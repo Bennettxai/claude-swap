@@ -45,7 +45,8 @@ CODEX_PAYLOAD = {
     "credits": {"balance": "0"},
 }
 
-# ``agy --print /usage --output-format json`` as Antigravity 1.5.20 prints it.
+# The shape of ``agy --print /usage --output-format json``, in camel case. 1.5.20
+# itself writes the bucket keys in snake case (test_snake_case_bucket_keys_are_read_too).
 AGY_PAYLOAD = {
     "status": "SUCCESS",
     "command": {
@@ -333,8 +334,35 @@ class TestReadGemini:
             return _runner()(cmd, **kwargs)
 
         plans.read_gemini(run=run, which=_which("agy"))
-        assert all(0 < kw["timeout"] <= 10 for kw in seen)
+        assert all(0 < kw["timeout"] <= 30 for kw in seen)
         assert all(kw["stdin"] == subprocess.DEVNULL for kw in seen)
+
+    def test_usage_gets_longer_than_antigravity_takes_to_answer(self):
+        # agy 1.5.20 answered /usage in 5.6 to 8.2 s on a MacBook (2026-12-02).
+        seen = {}
+
+        def run(cmd, **kwargs):
+            seen["version" if "--version" in cmd else "usage"] = kwargs["timeout"]
+            return _runner()(cmd, **kwargs)
+
+        plans.read_gemini(run=run, which=_which("agy"))
+        assert seen["usage"] >= 15
+
+    def test_a_reset_at_the_unix_epoch_is_no_reset(self):
+        # agy 1.5.20 gives an untouched bucket reset_time 1970-01-01T00:00:00Z.
+        payload = {
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 1,
+                 "reset_time": "2026-12-02T09:47:18Z"},
+                {"id": "3p-5h", "remaining_fraction": 1,
+                 "reset_time": "1970-01-01T00:00:00Z"},
+            ]}]}},
+        }
+        plan = plans.read_gemini(run=_runner(payload=payload), which=_which("agy"))
+        resets = {w.id: w.resets_at for w in plan.windows}
+        assert resets["gemini-5h"] == datetime(2026, 12, 2, 9, 47, 18, tzinfo=timezone.utc)
+        assert resets["3p-5h"] is None
 
 
 def _account(number: str, usage: UsageEntry, **kwargs) -> AccountSnapshot:
@@ -511,7 +539,19 @@ class TestReadAll:
             codex=meeting(_plan("codex")),
             gemini=meeting(_plan("gemini")),
         )
-        assert [row.provider for row in rows] == ["codex", "gemini"]
+        assert [row.provider for row in rows] == ["claude", "codex", "gemini"]
+
+    def test_with_no_claude_account_one_claude_row_says_so(self):
+        empty = AccountsSnapshot(active_number=None, accounts=(), taken_at=NOW)
+        rows = plans.read_all(
+            lambda: empty, codex=lambda: _plan("codex"), gemini=lambda: _plan("gemini")
+        )
+        claude = rows[0]
+        assert (claude.provider, claude.label, claude.status) == (
+            "claude", "Claude", "unavailable",
+        )
+        assert "cswap add" in claude.detail
+        assert claude.windows == ()
 
     def test_a_failed_claude_pass_reaches_the_caller(self):
         from claude_swap.exceptions import ConfigError
@@ -530,5 +570,5 @@ class TestReadAll:
         empty = AccountsSnapshot(active_number=None, accounts=(), taken_at=NOW)
         rows = plans.read_all(lambda: empty)
         assert [(row.provider, row.status) for row in rows] == [
-            ("codex", "unavailable"), ("gemini", "not_installed"),
+            ("claude", "unavailable"), ("codex", "unavailable"), ("gemini", "not_installed"),
         ]

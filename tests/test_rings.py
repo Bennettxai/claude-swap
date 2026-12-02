@@ -181,6 +181,9 @@ class TestMark:
         assert rings.mark(_plan("claude", "Claude 3")) == "C3"
         assert rings.mark(_plan("claude", "Claude 12")) == "12"
 
+    def test_the_claude_row_with_no_account_is_marked_c(self):
+        assert rings.mark(_plan("claude", "Claude")) == "C"
+
     def test_codex_and_gemini(self):
         assert rings.mark(_plan("codex", "Codex")) == "Cx"
         assert rings.mark(_plan("gemini", "Gemini")) == "Ge"

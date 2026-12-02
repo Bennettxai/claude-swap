@@ -57,7 +57,7 @@ One object, `{"schemaVersion":1,"plans":[…]}`, with the plans in ring order (C
 | Field | Meaning |
 |---|---|
 | `provider` | `claude`, `codex` or `gemini`. |
-| `label` | `Claude 2`, `Codex`, `Gemini`. |
+| `label` | `Claude 2`, `Codex`, `Gemini`; plain `Claude`, with `status` `unavailable`, when no subscription account is added. |
 | `account`, `plan` | The login's email and the plan name (`Max 20x`, `Plus`), or `null` when not known. |
 | `status` | `ok`, `token_expired`, `unavailable` (installed, not readable) or `not_installed`; `detail` says why when it is not `ok`. |
 | `active`, `ageSeconds` | Claude rows only: the live login, and the age of the stored reading. |

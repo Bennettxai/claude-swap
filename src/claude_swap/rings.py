@@ -126,6 +126,8 @@ def mark(plan: PlanUsage) -> str:
     """The two characters in the middle of a plan's ring."""
     if plan.provider == CLAUDE:
         slot = plan.label.rpartition(" ")[2]
+        if not slot.isdigit():
+            return "C"  # the row that says no account is added
         return f"C{slot}" if len(slot) == 1 else slot[-2:]
     return _MARKS.get(plan.provider, plan.label[:2])
 

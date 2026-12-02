@@ -17,7 +17,9 @@ draws and ``cswap go`` falls back across.
   natively from 1.1.11 on (measured on 1.5.20); an older release hands
   ``/usage`` to the model as a prompt, so it is never asked. The buckets are
   ``gemini-5h``, ``gemini-weekly``, ``3p-5h`` and ``3p-weekly``, each with a
-  ``remainingFraction``.
+  ``remainingFraction`` and a reset time; 1.5.20 writes them in snake case
+  and gives a bucket nothing has used the reset ``1970-01-01T00:00:00Z``,
+  which is read as no reset.
 
 Both readers are read-only: no token is refreshed, written, printed or
 logged, and a failure is a status, never an exception. The request and the
@@ -62,11 +64,13 @@ STATUS_NOT_INSTALLED = "not_installed"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_TIMEOUT_S = 5.0
 CODEX_EXPIRED_DETAIL = "Codex token expired: run `codex` to refresh it"
+NO_CLAUDE_ACCOUNT_DETAIL = "no subscription account added: run `cswap add`"
 
 # First Antigravity release whose print mode answers /usage itself.
 AGY_MIN_VERSION = (1, 1, 11)
 AGY_VERSION_TIMEOUT_S = 3.0
-AGY_USAGE_TIMEOUT_S = 8.0
+# agy 1.5.20 answered /usage in 5.6 to 8.2 s on a MacBook (measured 2026-12-02).
+AGY_USAGE_TIMEOUT_S = 20.0
 _AGY_BUCKETS = {
     "gemini-5h": "5h Gemini",
     "gemini-weekly": "7d Gemini",
@@ -497,11 +501,14 @@ def _agy_cli_windows(payload: object) -> tuple[PlanWindow, ...]:
             remaining = bucket.get("remainingFraction", bucket.get("remaining_fraction"))
             if bucket_id not in _AGY_BUCKETS or not _is_number(remaining):
                 continue
+            resets_at = _parse_iso(bucket.get("resetTime", bucket.get("reset_time")))
+            if resets_at is not None and resets_at.timestamp() <= 0:
+                resets_at = None  # what agy 1.5.20 gives a bucket nothing has used
             found[bucket_id] = PlanWindow(
                 bucket_id,
                 _AGY_BUCKETS[bucket_id],
                 _round_half_up((1 - max(0.0, min(1.0, remaining))) * 100),
-                _parse_iso(bucket.get("resetTime", bucket.get("reset_time"))),
+                resets_at,
             )
     return tuple(found[bucket_id] for bucket_id in _AGY_BUCKETS if bucket_id in found)
 
@@ -518,14 +525,21 @@ def read_all(
     """Every plan: the Claude accounts in ``take()``'s snapshot, Codex, Gemini.
 
     ``take`` is the caller's usage pass (``SnapshotSource.take``), so Claude's
-    usage is collected the way every other surface collects it. The three
-    reads run at once, since each may wait on the network or a subprocess.
-    ``codex`` and ``gemini`` default to :func:`read_codex` and
-    :func:`read_gemini`. An error from ``take`` reaches the caller; the other
-    two never raise.
+    usage is collected the way every other surface collects it. With no
+    subscription account in it, one ``Claude`` row says so, so the plan is
+    not silently missing. The three reads run at once, since each may wait on
+    the network or a subprocess. ``codex`` and ``gemini`` default to
+    :func:`read_codex` and :func:`read_gemini`. An error from ``take``
+    reaches the caller; the other two never raise.
     """
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="cswap-plans") as pool:
         snapshot = pool.submit(take)
         codex_row = pool.submit(codex or read_codex)
         gemini_row = pool.submit(gemini or read_gemini)
-        return [*claude_plans(snapshot.result()), codex_row.result(), gemini_row.result()]
+        claude_rows = claude_plans(snapshot.result()) or [
+            PlanUsage(
+                CLAUDE, "Claude", status=STATUS_UNAVAILABLE,
+                detail=NO_CLAUDE_ACCOUNT_DETAIL,
+            )
+        ]
+        return [*claude_rows, codex_row.result(), gemini_row.result()]

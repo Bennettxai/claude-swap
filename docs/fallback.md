@@ -71,7 +71,7 @@ One ring per plan, side by side and wrapped to the terminal: each Claude subscri
 
 Where the numbers come from:
 
-- Claude: the same usage pass as `cswap list`, so the usage cache decides whether anything is fetched.
+- Claude: the same usage pass as `cswap list`, so the usage cache decides whether anything is fetched. Only accounts added to cswap are shown; with none, a single `Claude` ring says to run `cswap add`.
 - Codex: `https://chatgpt.com/backend-api/wham/usage`, with the login the Codex CLI keeps in `$CODEX_HOME/auth.json` (default `~/.codex`). An expired token is reported, never refreshed: run `codex` to refresh it.
 - Gemini: `agy --print /usage --output-format json`, which Antigravity 1.1.11 and later answer without a model call.
 
