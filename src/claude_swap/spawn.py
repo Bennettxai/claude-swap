@@ -81,6 +81,19 @@ def run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
     return subprocess.run(cmd, **kwargs)
 
 
+def popen(cmd: Sequence[str], **kwargs: Any) -> subprocess.Popen[Any]:
+    """``subprocess.Popen`` for an argv list, on the same choice as :func:`run`.
+
+    For a child that outlives the call and has to be stopped by its caller:
+    the agent ``cswap go`` runs in the foreground.
+    """
+    if _spawn_path_applies(cmd, kwargs):
+        executable = _resolve(cmd[0], kwargs.get("env"))
+        if executable is not None and not _inheritable_fds_above_stdio():
+            return subprocess.Popen([executable, *cmd[1:]], close_fds=False, **kwargs)
+    return subprocess.Popen(cmd, **kwargs)
+
+
 def _spawn_path_applies(cmd: Any, kwargs: dict[str, Any]) -> bool:
     return (
         sys.platform == "darwin"

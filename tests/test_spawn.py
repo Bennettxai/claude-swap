@@ -304,3 +304,50 @@ print("SPAWN-DONE", file=sys.stderr, flush=True)
             pytest.skip("libmalloc's fork hook did not arm on this macOS")
         assert "SPAWN-DONE" in fixed
         assert "MallocStackLogging" not in fixed, fixed
+
+
+# ---------------------------------------------------------------------------
+# popen: the same decision for a child that outlives the call
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def popen_recorder(monkeypatch):
+    """Replace the real ``subprocess.Popen`` and collect what the helper hands it."""
+    calls = []
+
+    def fake(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return object()
+
+    monkeypatch.setattr(spawn.subprocess, "Popen", fake)
+    return calls
+
+
+class TestPopen:
+    def test_bare_name_is_resolved_and_spawned_without_fork(self, darwin, popen_recorder):
+        spawn.popen(["claude", "--resume", "abc"])
+        assert popen_recorder == [
+            ([os.path.abspath("/bin/claude"), "--resume", "abc"], {"close_fds": False})
+        ]
+
+    def test_inheritable_descriptor_keeps_the_fork_path(
+        self, darwin, popen_recorder, monkeypatch
+    ):
+        monkeypatch.setattr(spawn, "_inheritable_fds_above_stdio", lambda: True)
+        spawn.popen(["claude"])
+        assert popen_recorder == [(["claude"], {})]
+
+    def test_a_shape_cpython_forks_for_is_passed_through(self, darwin, popen_recorder):
+        spawn.popen(["claude"], cwd="/")
+        assert popen_recorder == [(["claude"], {"cwd": "/"})]
+
+    def test_other_platforms_are_passed_through(self, monkeypatch, popen_recorder):
+        monkeypatch.setattr(sys, "platform", "linux")
+        spawn.popen(["claude", "-p"], env={"PATH": "/bin"})
+        assert popen_recorder == [(["claude", "-p"], {"env": {"PATH": "/bin"}})]
+
+    def test_it_returns_the_process(self, monkeypatch):
+        sentinel = object()
+        monkeypatch.setattr(spawn.subprocess, "Popen", lambda cmd, **kw: sentinel)
+        assert spawn.popen(["claude"]) is sentinel
