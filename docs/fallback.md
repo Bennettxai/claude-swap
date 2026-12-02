@@ -6,10 +6,10 @@ Reference for `cswap go` and `cswap rings`. Everyday use is in the [README](../R
 
 `fallback.order` lists the plans `cswap go` may use, in order (default `claude,codex,gemini`). A plan left out is never used. Each time it has to start an agent, `cswap go` takes the first plan in that order with room.
 
-- **Claude** has room when an account is under its own switch lines: the lines `cswap auto` leaves at (`autoswitch.threshold`, `autoswitch.weeklyThreshold`, a per-account threshold). If the live login is over its lines and another account is not, `cswap go` switches to that account first, with the same ranking and the same switch as `cswap auto` ([auto-switch.md](auto-switch.md)). An account Claude Code refused during this run counts as spent until its limit resets, whatever its stored usage says.
+- **Claude** has room when an account is under its own switch lines: the lines `cswap auto` leaves at (`autoswitch.threshold`, `autoswitch.weeklyThreshold`, a per-account threshold). If the live login is over its lines and another account is not, `cswap go` switches to that account first, with the same ranking and the same switch as `cswap auto` ([auto-switch.md](auto-switch.md)). An account Claude Code refused during this run counts as spent until its limit resets, whatever its stored usage says. A login cswap does not manage (nothing added with `cswap add` yet) has room until Claude Code refuses it, so plain `claude` still goes first.
 - **Codex** and **Gemini** have room while every account-wide window is under `fallback.threshold` (default 95). Per-model windows do not count. Gemini is judged on its own `gemini-*` buckets when Antigravity reports them, because the session it starts runs a Gemini model.
 - A plan whose CLI (`claude`, `codex`, `agy`) is not on PATH is skipped.
-- A plan that is installed but whose usage cannot be read (an expired Codex token, `agy` not answering, no Claude reading yet) is not skipped: it is tried after every plan known to have room, the first such plan in the order.
+- A plan that is installed but whose usage cannot be read (an expired Codex token, `agy` not answering, no reading yet for a Claude account cswap manages) is not skipped: it is tried after every plan known to have room, the first such plan in the order.
 - With nothing to run, `cswap go` says why each plan was passed over and exits with 3.
 
 ## What it runs

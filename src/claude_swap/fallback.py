@@ -148,13 +148,15 @@ class ClaudeSide:
         (inside the hysteresis margin or the cooldown), which then is over
         its line but not refused. False when no account has room: each is
         refused or at or over a line. None when that cannot be told, because
-        usage is unreadable or the live login is not one cswap manages.
+        usage is unreadable. A live login cswap does not manage (no
+        ``cswap add`` yet) is room until it is refused: it is what plain
+        ``claude`` would use, and the transcript shows its refusal.
         """
         refused = self._still_refused()
         current = self._switcher.current_account_number()
         if current is None:
             # No managed login to rank against or switch away from.
-            return False if _UNMANAGED in refused else None
+            return _UNMANAGED not in refused
         managed = {key: reset for key, reset in refused.items() if key != _UNMANAGED}
         room = self._engine.room_by_account(rejected=managed)
         if room.get(current) is True:

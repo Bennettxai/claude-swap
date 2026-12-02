@@ -530,10 +530,14 @@ class TestClaudeSide:
         side.usage = {"1": None, "2": _usage(10)}
         assert side.settle() is True
 
-    def test_a_login_cswap_does_not_manage_is_unknown_until_it_is_refused(self, temp_home):
+    def test_a_login_cswap_does_not_manage_is_room_until_it_is_refused(self, temp_home):
+        # Someone who has not run `cswap add` still has the login plain `claude`
+        # uses. Nothing says it is spent, so Claude keeps its place first in
+        # fallback.order instead of going after Codex and Gemini; the
+        # transcript tailer sees the refusal when it comes.
         harness = ClaudeSideHarness(temp_home)
         harness.h.make_live("stranger@example.com", 9)
-        assert harness.settle() is None
+        assert harness.settle() is True
         assert harness.side.label() == "Claude"
         harness.side.reject(_hit())
         assert harness.settle() is False
