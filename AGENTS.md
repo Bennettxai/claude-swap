@@ -29,7 +29,7 @@ No linter or formatter is configured. Match the style of the file you are in.
 Each topic has one home. Link to it; do not copy it.
 
 - `README.md` shows what the tool does and how to use each feature at a glance. Keep an addition to a line or two.
-- `docs/` holds the exact rules and reference: `auto-switch.md`, `json-output.md`, `menubar.md`. When you change that behaviour, update that page.
+- `docs/` holds the exact rules and reference: `auto-switch.md`, `fallback.md`, `json-output.md`, `menubar.md`. When you change that behaviour, update that page.
 - How a mechanism works belongs in the docstring of the module that owns it.
 - `docs/architecture.md` changes only when module ownership, a cross-module flow or a codebase-wide rule changes.
 

@@ -49,3 +49,19 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 ## `cswap auto --json`
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
+
+## `cswap rings --json`
+
+One object, `{"schemaVersion":1,"plans":[…]}`, with the plans in ring order (Claude accounts with the live login first, then Codex, then Gemini). Each plan has:
+
+| Field | Meaning |
+|---|---|
+| `provider` | `claude`, `codex` or `gemini`. |
+| `label` | `Claude 2`, `Codex`, `Gemini`. |
+| `account`, `plan` | The login's email and the plan name (`Max 20x`, `Plus`), or `null` when not known. |
+| `status` | `ok`, `token_expired`, `unavailable` (installed, not readable) or `not_installed`; `detail` says why when it is not `ok`. |
+| `active`, `ageSeconds` | Claude rows only: the live login, and the age of the stored reading. |
+| `windows` | Every window read: `id`, `label`, `usedPercent`, `resetsAt` (ISO-8601 UTC or `null`), `scoped` (`true` for a per-model window, which no ring shows). |
+| `rings` | The tracks the ring draws, outer first: `id`, `usedPercent`, `tone` (`normal`, `warning` from 70, `danger` from 90). |
+
+The rules behind the rings are in [fallback.md](fallback.md#cswap-rings).
