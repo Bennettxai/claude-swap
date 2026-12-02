@@ -38,6 +38,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -503,3 +504,28 @@ def _agy_cli_windows(payload: object) -> tuple[PlanWindow, ...]:
                 _parse_iso(bucket.get("resetTime", bucket.get("reset_time"))),
             )
     return tuple(found[bucket_id] for bucket_id in _AGY_BUCKETS if bucket_id in found)
+
+
+# -- every plan -----------------------------------------------------------
+
+
+def read_all(
+    take: Callable[[], AccountsSnapshot],
+    *,
+    codex: Callable[[], PlanUsage] | None = None,
+    gemini: Callable[[], PlanUsage] | None = None,
+) -> list[PlanUsage]:
+    """Every plan: the Claude accounts in ``take()``'s snapshot, Codex, Gemini.
+
+    ``take`` is the caller's usage pass (``SnapshotSource.take``), so Claude's
+    usage is collected the way every other surface collects it. The three
+    reads run at once, since each may wait on the network or a subprocess.
+    ``codex`` and ``gemini`` default to :func:`read_codex` and
+    :func:`read_gemini`. An error from ``take`` reaches the caller; the other
+    two never raise.
+    """
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="cswap-plans") as pool:
+        snapshot = pool.submit(take)
+        codex_row = pool.submit(codex or read_codex)
+        gemini_row = pool.submit(gemini or read_gemini)
+        return [*claude_plans(snapshot.result()), codex_row.result(), gemini_row.result()]

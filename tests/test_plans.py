@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
@@ -469,3 +470,65 @@ class TestToJson:
                 }
             ],
         }
+
+
+class TestReadAll:
+    def _snapshot(self) -> AccountsSnapshot:
+        reading = {"five_hour": {"pct": 10.0}}
+        return AccountsSnapshot(
+            active_number="1",
+            accounts=(
+                _account(
+                    "1", UsageEntry(last_good=reading, fetched_at=NOW, age_s=0.0),
+                    is_active=True,
+                ),
+            ),
+            taken_at=NOW,
+        )
+
+    def test_claude_accounts_then_codex_then_gemini(self):
+        codex, gemini = _plan("codex"), _plan("gemini")
+        rows = plans.read_all(
+            self._snapshot, codex=lambda: codex, gemini=lambda: gemini
+        )
+        assert [(row.provider, row.label) for row in rows] == [
+            ("claude", "Claude 1"), ("codex", "Codex"), ("gemini", "Gemini"),
+        ]
+        assert rows[1] is codex and rows[2] is gemini
+
+    def test_the_three_reads_run_at_once(self):
+        # Each read waits for the other two: run one after another, they never meet.
+        barrier = threading.Barrier(3, timeout=5)
+
+        def meeting(value):
+            def read():
+                barrier.wait()
+                return value
+            return read
+
+        rows = plans.read_all(
+            meeting(AccountsSnapshot(active_number=None, accounts=(), taken_at=NOW)),
+            codex=meeting(_plan("codex")),
+            gemini=meeting(_plan("gemini")),
+        )
+        assert [row.provider for row in rows] == ["codex", "gemini"]
+
+    def test_a_failed_claude_pass_reaches_the_caller(self):
+        from claude_swap.exceptions import ConfigError
+
+        def take():
+            raise ConfigError("corrupt sequence.json")
+
+        with pytest.raises(ConfigError):
+            plans.read_all(
+                take, codex=lambda: _plan("codex"), gemini=lambda: _plan("gemini")
+            )
+
+    def test_the_readers_are_looked_up_when_called(self, monkeypatch):
+        monkeypatch.setattr(plans, "read_codex", lambda: _plan("codex", "unavailable"))
+        monkeypatch.setattr(plans, "read_gemini", lambda: _plan("gemini", "not_installed"))
+        empty = AccountsSnapshot(active_number=None, accounts=(), taken_at=NOW)
+        rows = plans.read_all(lambda: empty)
+        assert [(row.provider, row.status) for row in rows] == [
+            ("codex", "unavailable"), ("gemini", "not_installed"),
+        ]

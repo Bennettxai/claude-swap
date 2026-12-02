@@ -2645,3 +2645,126 @@ class TestPersonAtTerminal:
         args = cli.argparse.Namespace(json=False, menubar=False)
         with patch.object(sys.stdin, "isatty", side_effect=ValueError("closed")):
             assert cli._person_at_terminal(args) is False
+
+
+class TestRingsCommand:
+    """`cswap rings`: every plan's usage ring, Claude through the usage pass."""
+
+    RESET = "2026-12-02T20:00:00Z"
+
+    def _codex(self):
+        from datetime import datetime, timezone
+
+        from claude_swap import plans
+
+        return plans.PlanUsage(
+            "codex", "Codex", plan="Plus", account="dev@example.com",
+            windows=(
+                plans.PlanWindow(
+                    "primary", "5h", 42.0,
+                    datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc),
+                ),
+                plans.PlanWindow("secondary", "7d", 91.0),
+            ),
+        )
+
+    def _gemini(self):
+        from claude_swap import plans
+
+        return plans.PlanUsage(
+            "gemini", "Gemini", status="not_installed",
+            detail="the agy (Antigravity) CLI is not on PATH",
+        )
+
+    def _snapshot(self):
+        from claude_swap.models import AccountSnapshot, AccountsSnapshot
+        from claude_swap.usage_store import UsageEntry
+
+        reading = {"five_hour": {"pct": 12.0}, "seven_day": {"pct": 75.0}}
+        return AccountsSnapshot(
+            active_number="1",
+            accounts=(
+                AccountSnapshot(
+                    number="1", email="a@example.com", org_name="", org_uuid="",
+                    is_active=True, kind="oauth", switchable=True,
+                    usage=UsageEntry(last_good=reading, fetched_at=1.0, age_s=5.0),
+                ),
+            ),
+            taken_at=1.0,
+        )
+
+    def _run(self, argv):
+        from claude_swap.snapshot_source import SnapshotSource
+
+        with patch("claude_swap.plans.read_codex", return_value=self._codex()), \
+             patch("claude_swap.plans.read_gemini", return_value=self._gemini()), \
+             patch.object(
+                 SnapshotSource, "take", autospec=True, return_value=self._snapshot()
+             ) as take, \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "rings", *argv]):
+            cli.main()
+        return take
+
+    def test_json_is_every_plan_in_ring_order(self, temp_home, capsys):
+        take = self._run(["--json"])
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["schemaVersion"] == 1
+        assert [p["provider"] for p in payload["plans"]] == ["claude", "codex", "gemini"]
+        claude, codex, gemini = payload["plans"]
+        assert claude["label"] == "Claude 1" and claude["active"] is True
+        assert [r["usedPercent"] for r in claude["rings"]] == [12.0, 75.0]
+        assert codex["windows"][0]["resetsAt"] == self.RESET
+        assert [r["tone"] for r in codex["rings"]] == ["normal", "danger"]
+        assert gemini["status"] == "not_installed" and gemini["rings"] == []
+        # Claude's usage came from the shared usage pass, with no extra fetch.
+        take.assert_called_once()
+
+    def test_text_shows_each_plan_with_percent_and_reset(self, temp_home, capsys, monkeypatch):
+        monkeypatch.setenv("NO_COLOR", "1")
+        monkeypatch.setenv("COLUMNS", "200")
+        self._run([])
+        out = capsys.readouterr().out
+        assert "Claude 1 (active)" in out
+        assert "Codex · Plus" in out
+        assert "5h 42% · resets " in out
+        assert "7d 91%" in out
+        assert "Gemini" in out and "not installed" in out
+        # Side by side: the three titles share one line.
+        title_line = next(line for line in out.splitlines() if "Codex · Plus" in line)
+        assert "Claude 1" in title_line and "Gemini" in title_line
+
+    def test_a_switcher_error_is_exit_1_and_an_envelope_in_json(self, temp_home, capsys):
+        from claude_swap.exceptions import ConfigError
+
+        with patch("claude_swap.cli.ClaudeAccountSwitcher", side_effect=ConfigError("nope")), \
+             patch.object(sys, "argv", ["claude-swap", "rings", "--json"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 1
+        envelope = json.loads(capsys.readouterr().out)
+        assert "nope" in json.dumps(envelope)
+
+    def test_a_switcher_error_without_json_goes_to_stderr(self, temp_home, capsys):
+        from claude_swap.exceptions import ConfigError
+
+        with patch("claude_swap.cli.ClaudeAccountSwitcher", side_effect=ConfigError("nope")), \
+             patch.object(sys, "argv", ["claude-swap", "rings"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 1
+        assert "nope" in capsys.readouterr().err
+
+    def test_unknown_flag_errors(self, temp_home):
+        with patch.object(sys, "argv", ["claude-swap", "rings", "--bogus"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+
+    def test_main_help_lists_rings(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "help"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 0
+        out = capsys.readouterr().out
+        assert "rings " in out

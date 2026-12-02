@@ -971,6 +971,56 @@ Defaults live in settings.json in the backup root; flags override them.
         sys.exit(130)
 
 
+def _rings_command(argv: list[str]) -> None:
+    """Handle `cswap rings [--json]`: one usage ring per plan.
+
+    Claude's accounts come from the same usage pass as `cswap list`
+    (``SnapshotSource.take``), so the store decides what is fetched; Codex
+    and Gemini are read alongside it (``plans.read_all``). There is no
+    watch mode: ``poll_policy`` paces only Claude's usage endpoint, and a
+    repaint would read the other two plans again each time.
+    """
+    import shutil
+
+    from claude_swap import plans, rings
+    from claude_swap.snapshot_source import SnapshotSource
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} rings",
+        description=(
+            "Show the usage of every plan as rings: each Claude account, then "
+            "Codex (ChatGPT plan), then Gemini (Antigravity). Outer track: the "
+            "session window; inner: the weekly one."
+        ),
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the plans, their windows and their rings as JSON on stdout",
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        rows = plans.read_all(SnapshotSource(switcher).take)
+    except ClaudeSwitchError as e:
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+        sys.exit(130)
+
+    if args.json:
+        print(json.dumps(rings.plans_payload(rows), indent=2))
+    else:
+        print(rings.render_plans(rows, width=shutil.get_terminal_size().columns))
+
+
 def _config_command(argv: list[str]) -> None:
     """Handle `cswap config [list|get KEY|set KEY VALUE|unset KEY|path]`.
 
@@ -1458,6 +1508,9 @@ def main() -> None:
     if argv and argv[0] == "auto":
         _auto_command(argv[1:])
         return  # only reachable in tests where sys.exit is mocked
+    if argv and argv[0] == "rings":
+        _rings_command(argv[1:])
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "config":
         _config_command(sys.argv[2:])
         return
@@ -1529,6 +1582,7 @@ Commands:
   %(prog)s swap <a> <b>               exchange two accounts' slot numbers
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s auto                       auto-switch when nearing rate limits
+  %(prog)s rings                      usage rings: Claude accounts, Codex, Gemini
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts
