@@ -1,0 +1,471 @@
+"""Tests for the other plans' usage readers (plans.py)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import urllib.error
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from claude_swap import paths, plans
+from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.usage_store import UsageEntry
+
+NOW = 1_800_000_000.0
+
+# The shape ``chatgpt.com/backend-api/wham/usage`` answers with, values made up.
+CODEX_PAYLOAD = {
+    "email": "dev@example.com",
+    "plan_type": "plus",
+    "rate_limit": {
+        "primary_window": {
+            "used_percent": 12.4,
+            "limit_window_seconds": 18000,
+            "reset_at": 1_800_003_600,
+        },
+        "secondary_window": {
+            "used_percent": 61.5,
+            "limit_window_seconds": 604800,
+            "reset_after_seconds": 7200,
+        },
+    },
+    "additional_rate_limits": [
+        {
+            "limit_name": "codex_bengalfox",
+            "rate_limit": {
+                "primary_window": {"used_percent": 99, "limit_window_seconds": 604800}
+            },
+        }
+    ],
+    "credits": {"balance": "0"},
+}
+
+# ``agy --print /usage --output-format json`` as Antigravity 1.5.20 prints it.
+AGY_PAYLOAD = {
+    "status": "SUCCESS",
+    "command": {
+        "name": "usage",
+        "data": {
+            "groups": [
+                {
+                    "buckets": [
+                        {"bucketId": "3p-weekly", "remainingFraction": 0.75},
+                        {"bucketId": "3p-5h", "remainingFraction": 0.5},
+                    ]
+                },
+                {
+                    "buckets": [
+                        {"bucketId": "gemini-weekly", "remainingFraction": 1},
+                        {
+                            "bucketId": "gemini-5h",
+                            "remainingFraction": 0.875,
+                            "resetTime": "2026-11-24T20:00:00Z",
+                        },
+                        {"bucketId": "gemini-weekly", "remainingFraction": "0"},
+                        {"bucketId": "unknown-bucket", "remainingFraction": 0.25},
+                    ]
+                },
+            ]
+        },
+    },
+}
+
+
+def _codex_home(tmp_path: Path, auth: dict | None) -> Path:
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    if auth is not None:
+        (home / "auth.json").write_text(json.dumps(auth))
+    return home
+
+
+def _signed_in(tmp_path: Path) -> Path:
+    return _codex_home(
+        tmp_path,
+        {"tokens": {"access_token": "codex-secret-token", "account_id": "acct-1"}},
+    )
+
+
+def _which(*found: str):
+    return lambda name: f"/usr/local/bin/{name}" if name in found else None
+
+
+class TestReadCodex:
+    def test_reads_the_two_account_wide_windows_and_the_plan(self, tmp_path):
+        seen = {}
+
+        def fetch(url, headers, timeout):
+            seen.update(url=url, headers=headers, timeout=timeout)
+            return 200, json.dumps(CODEX_PAYLOAD).encode()
+
+        plan = plans.read_codex(
+            fetch=fetch, home=_signed_in(tmp_path), which=_which("codex"),
+            clock=lambda: NOW,
+        )
+
+        assert seen["url"] == "https://chatgpt.com/backend-api/wham/usage"
+        assert seen["headers"]["Authorization"] == "Bearer codex-secret-token"
+        assert seen["headers"]["chatgpt-account-id"] == "acct-1"
+        assert seen["timeout"] <= 10
+        assert (plan.provider, plan.label, plan.plan, plan.status) == (
+            "codex", "Codex", "Plus", "ok",
+        )
+        assert plan.account == "dev@example.com"
+        assert [(w.id, w.label, w.used_percent, w.scoped) for w in plan.windows] == [
+            ("primary", "5h", 12, False),
+            ("secondary", "7d", 62, False),
+            ("additional:codex_bengalfox", "codex_bengalfox", 99, True),
+        ]
+        assert plan.windows[0].resets_at == datetime.fromtimestamp(
+            1_800_003_600, tz=timezone.utc
+        )
+        assert plan.windows[1].resets_at == datetime.fromtimestamp(
+            NOW + 7200, tz=timezone.utc
+        )
+        assert plan.windows[2].resets_at is None
+
+    def test_no_account_id_sends_no_account_header(self, tmp_path):
+        home = _codex_home(tmp_path, {"tokens": {"access_token": "t"}})
+        seen = {}
+
+        def fetch(url, headers, timeout):
+            seen.update(headers)
+            return 200, json.dumps(CODEX_PAYLOAD).encode()
+
+        plans.read_codex(fetch=fetch, home=home, which=_which("codex"))
+        assert "chatgpt-account-id" not in seen
+
+    @pytest.mark.parametrize("code", [401, 403])
+    def test_rejected_token_is_token_expired(self, tmp_path, code):
+        plan = plans.read_codex(
+            fetch=lambda *a: (code, b"{}"),
+            home=_signed_in(tmp_path), which=_which("codex"),
+        )
+        assert plan.status == "token_expired"
+        assert plan.windows == ()
+        assert "codex" in plan.detail
+
+    def test_other_http_status_is_unavailable(self, tmp_path):
+        plan = plans.read_codex(
+            fetch=lambda *a: (503, b"busy"),
+            home=_signed_in(tmp_path), which=_which("codex"),
+        )
+        assert (plan.status, plan.detail) == ("unavailable", "usage endpoint returned 503")
+
+    def test_a_failed_request_is_a_status_and_never_names_the_token(self, tmp_path):
+        def fetch(url, headers, timeout):
+            raise urllib.error.URLError(f"boom {headers['Authorization']}")
+
+        plan = plans.read_codex(
+            fetch=fetch, home=_signed_in(tmp_path), which=_which("codex")
+        )
+        assert plan.status == "unavailable"
+        assert "codex-secret-token" not in (plan.detail or "")
+
+    def test_a_body_that_is_not_json_is_unavailable(self, tmp_path):
+        plan = plans.read_codex(
+            fetch=lambda *a: (200, b"<html>"),
+            home=_signed_in(tmp_path), which=_which("codex"),
+        )
+        assert plan.status == "unavailable"
+
+    def test_a_plan_with_no_windows_is_unavailable(self, tmp_path):
+        plan = plans.read_codex(
+            fetch=lambda *a: (200, json.dumps({"plan_type": "free"}).encode()),
+            home=_signed_in(tmp_path), which=_which("codex"),
+        )
+        assert (plan.status, plan.plan) == ("unavailable", "Free")
+        assert plan.detail == "no quota data for this plan"
+
+    def test_no_cli_is_not_installed_and_sends_nothing(self, tmp_path):
+        def fetch(*a):
+            raise AssertionError("must not fetch")
+
+        plan = plans.read_codex(
+            fetch=fetch, home=_signed_in(tmp_path), which=_which()
+        )
+        assert plan.status == "not_installed"
+
+    @pytest.mark.parametrize(
+        "auth",
+        [None, {}, {"tokens": {}}, {"OPENAI_API_KEY": "sk-x"}, {"tokens": {"access_token": 5}}],
+    )
+    def test_no_plan_login_is_unavailable_and_sends_nothing(self, tmp_path, auth):
+        def fetch(*a):
+            raise AssertionError("must not fetch")
+
+        plan = plans.read_codex(
+            fetch=fetch, home=_codex_home(tmp_path, auth), which=_which("codex")
+        )
+        assert plan.status == "unavailable"
+        assert plan.detail
+
+    def test_default_fetch_goes_through_urllib_and_reports_http_errors(
+        self, tmp_path, monkeypatch
+    ):
+        def urlopen(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, "no", {}, None)
+
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        plan = plans.read_codex(home=_signed_in(tmp_path), which=_which("codex"))
+        assert plan.status == "token_expired"
+
+    def test_default_home_follows_codex_home(self, temp_home, monkeypatch):
+        assert paths.get_codex_home() == temp_home / ".codex"
+        monkeypatch.setenv("CODEX_HOME", str(temp_home / "elsewhere"))
+        assert paths.get_codex_home() == temp_home / "elsewhere"
+
+
+def _runner(version: str = "1.5.20", payload: object = AGY_PAYLOAD, rc: int = 0):
+    calls: list[list[str]] = []
+
+    def run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if "--version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, version + "\n", "")
+        body = payload if isinstance(payload, str) else json.dumps(payload)
+        return subprocess.CompletedProcess(cmd, rc, body, "")
+
+    run.calls = calls
+    return run
+
+
+class TestReadGemini:
+    def test_reads_the_four_buckets_in_a_fixed_order(self):
+        run = _runner()
+        plan = plans.read_gemini(run=run, which=_which("agy"))
+
+        assert (plan.provider, plan.label, plan.status) == ("gemini", "Gemini", "ok")
+        assert [(w.id, w.used_percent) for w in plan.windows] == [
+            ("gemini-5h", 13),
+            ("gemini-weekly", 0),
+            ("3p-5h", 50),
+            ("3p-weekly", 25),
+        ]
+        assert plan.windows[0].resets_at == datetime(
+            2026, 11, 24, 20, 0, tzinfo=timezone.utc
+        )
+        assert plan.windows[1].resets_at is None
+        assert not any(w.scoped for w in plan.windows)
+        usage_call = run.calls[1]
+        assert usage_call[0] == "/usr/local/bin/agy"
+        assert usage_call[1:5] == ["--print", "/usage", "--output-format", "json"]
+        assert usage_call[5] == "--log-file"
+
+    def test_snake_case_bucket_keys_are_read_too(self):
+        payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {"buckets": [{"id": "gemini-5h", "remaining_fraction": 0.4,
+                                      "reset_time": "2026-11-24T20:00:00Z"}]}
+                    ]
+                },
+            },
+        }
+        plan = plans.read_gemini(run=_runner(payload=payload), which=_which("agy"))
+        assert [(w.id, w.used_percent) for w in plan.windows] == [("gemini-5h", 60)]
+
+    def test_remaining_fraction_is_clamped(self):
+        payload = {
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{"buckets": [
+                {"bucketId": "gemini-5h", "remainingFraction": 1.4},
+                {"bucketId": "gemini-weekly", "remainingFraction": -0.2},
+            ]}]}},
+        }
+        plan = plans.read_gemini(run=_runner(payload=payload), which=_which("agy"))
+        assert [w.used_percent for w in plan.windows] == [0, 100]
+
+    def test_no_cli_is_not_installed(self):
+        def run(cmd, **kwargs):
+            raise AssertionError("must not run")
+
+        assert plans.read_gemini(run=run, which=_which()).status == "not_installed"
+
+    def test_an_old_cli_is_unavailable_and_is_not_asked_for_usage(self):
+        run = _runner(version="1.1.10")
+        plan = plans.read_gemini(run=run, which=_which("agy"))
+        assert plan.status == "unavailable"
+        assert "1.1.11" in plan.detail
+        assert len(run.calls) == 1
+
+    def test_an_unreadable_version_is_unavailable(self):
+        plan = plans.read_gemini(run=_runner(version="dev"), which=_which("agy"))
+        assert plan.status == "unavailable"
+
+    @pytest.mark.parametrize(
+        "payload",
+        ["not json", {"status": "ERROR"}, {"status": "SUCCESS", "command": {"name": "help"}},
+         {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}}],
+    )
+    def test_output_without_buckets_is_unavailable(self, payload):
+        plan = plans.read_gemini(run=_runner(payload=payload), which=_which("agy"))
+        assert plan.status == "unavailable"
+        assert plan.windows == ()
+
+    def test_a_failing_cli_is_unavailable(self):
+        plan = plans.read_gemini(run=_runner(rc=1), which=_which("agy"))
+        assert plan.status == "unavailable"
+
+    def test_a_cli_that_hangs_or_cannot_start_is_unavailable(self):
+        def hangs(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 1))
+
+        def missing(cmd, **kwargs):
+            raise FileNotFoundError(cmd[0])
+
+        assert plans.read_gemini(run=hangs, which=_which("agy")).status == "unavailable"
+        assert plans.read_gemini(run=missing, which=_which("agy")).status == "unavailable"
+
+    def test_helper_runs_are_bounded_and_read_no_terminal(self):
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append(kwargs)
+            return _runner()(cmd, **kwargs)
+
+        plans.read_gemini(run=run, which=_which("agy"))
+        assert all(0 < kw["timeout"] <= 10 for kw in seen)
+        assert all(kw["stdin"] == subprocess.DEVNULL for kw in seen)
+
+
+def _account(number: str, usage: UsageEntry, **kwargs) -> AccountSnapshot:
+    defaults = dict(
+        number=number, email=f"u{number}@example.com", org_name="", org_uuid="",
+        is_active=False, kind="oauth", switchable=True, usage=usage,
+    )
+    defaults.update(kwargs)
+    return AccountSnapshot(**defaults)
+
+
+class TestClaudePlans:
+    def test_one_plan_per_subscription_account(self):
+        reading = {
+            "five_hour": {"pct": 42.0, "resets_at": "2026-12-02T20:00:00+00:00"},
+            "seven_day": {"pct": 81.0},
+            "scoped": [{"name": "Fable", "pct": 99.0}],
+        }
+        snap = AccountsSnapshot(
+            active_number="1",
+            accounts=(
+                _account(
+                    "1", UsageEntry(last_good=reading, fetched_at=NOW, age_s=30.0),
+                    is_active=True, alias="work",
+                    subscription_plan={"tier": "default_claude_max_20x"},
+                ),
+                _account("2", UsageEntry(sentinel=USAGE_TOKEN_EXPIRED)),
+                _account("3", UsageEntry(sentinel=USAGE_API_KEY), kind="api_key"),
+                _account("4", UsageEntry(last_error="http-429")),
+            ),
+            taken_at=NOW,
+        )
+
+        first, second, fourth = plans.claude_plans(snap)
+
+        assert (first.provider, first.label, first.account, first.active) == (
+            "claude", "Claude 1", "u1@example.com", True,
+        )
+        assert first.status == "ok"
+        assert first.plan == "Max 20x"
+        assert first.age_seconds == 30.0
+        assert [(w.id, w.label, w.used_percent, w.scoped) for w in first.windows] == [
+            ("five_hour", "5h", 42.0, False),
+            ("seven_day", "7d", 81.0, False),
+            ("scoped:Fable", "Fable", 99.0, True),
+        ]
+        assert first.windows[0].resets_at == datetime(
+            2026, 12, 2, 20, 0, tzinfo=timezone.utc
+        )
+        assert (second.label, second.status) == ("Claude 2", "token_expired")
+        assert (fourth.label, fourth.status, fourth.detail) == (
+            "Claude 4", "unavailable", "http-429",
+        )
+
+    def test_a_window_without_a_figure_is_left_out(self):
+        snap = AccountsSnapshot(
+            active_number=None,
+            accounts=(
+                _account("1", UsageEntry(
+                    last_good={"five_hour": {"pct": None}, "seven_day": {"pct": 5}},
+                    fetched_at=NOW, age_s=0.0,
+                )),
+            ),
+            taken_at=NOW,
+        )
+        (plan,) = plans.claude_plans(snap)
+        assert [w.id for w in plan.windows] == ["seven_day"]
+
+
+def _plan(provider="codex", status="ok", windows=()):
+    return plans.PlanUsage(
+        provider=provider, label=provider.title(), status=status, windows=tuple(windows)
+    )
+
+
+def _w(id, used, scoped=False):
+    return plans.PlanWindow(id=id, label=id, used_percent=used, scoped=scoped)
+
+
+class TestHasRoom:
+    def test_every_account_wide_window_must_be_under_the_threshold(self):
+        assert plans.has_room(_plan(windows=[_w("a", 10), _w("b", 94.9)]), 95) is True
+        assert plans.has_room(_plan(windows=[_w("a", 10), _w("b", 95)]), 95) is False
+
+    def test_model_scoped_windows_do_not_count(self):
+        plan = _plan(windows=[_w("a", 10), _w("additional:x", 100, scoped=True)])
+        assert plans.has_room(plan, 95) is True
+
+    @pytest.mark.parametrize("status", ["token_expired", "unavailable", "not_installed"])
+    def test_an_unreadable_plan_is_unknown(self, status):
+        assert plans.has_room(_plan(status=status), 95) is None
+
+    def test_a_plan_with_only_scoped_windows_is_unknown(self):
+        assert plans.has_room(_plan(windows=[_w("x:y", 1, scoped=True)]), 95) is None
+
+    def test_gemini_is_judged_on_its_own_models_buckets(self):
+        spent_elsewhere = _plan(
+            "gemini", windows=[_w("gemini-5h", 5), _w("gemini-weekly", 20),
+                               _w("3p-5h", 100), _w("3p-weekly", 100)],
+        )
+        assert plans.has_room(spent_elsewhere, 95) is True
+        spent = _plan("gemini", windows=[_w("gemini-5h", 100), _w("3p-5h", 0)])
+        assert plans.has_room(spent, 95) is False
+
+
+class TestToJson:
+    def test_shape(self):
+        plan = plans.PlanUsage(
+            provider="codex", label="Codex", plan="Plus", account="dev@example.com",
+            windows=(
+                plans.PlanWindow(
+                    "primary", "5h", 12,
+                    datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc),
+                ),
+            ),
+        )
+        assert plans.plan_to_json(plan) == {
+            "provider": "codex",
+            "label": "Codex",
+            "account": "dev@example.com",
+            "plan": "Plus",
+            "status": "ok",
+            "detail": None,
+            "active": False,
+            "ageSeconds": None,
+            "windows": [
+                {
+                    "id": "primary",
+                    "label": "5h",
+                    "usedPercent": 12,
+                    "resetsAt": "2026-12-02T20:00:00Z",
+                    "scoped": False,
+                }
+            ],
+        }

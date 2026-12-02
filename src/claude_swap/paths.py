@@ -111,6 +111,17 @@ def get_credentials_path() -> Path:
     return secure_home / ".credentials.json"
 
 
+def get_codex_home() -> Path:
+    """Return the Codex CLI's home directory (``CODEX_HOME`` or ``~/.codex``).
+
+    Codex CLI 0.172.0 keeps its ChatGPT login in ``auth.json`` there.
+    """
+    env = os.environ.get("CODEX_HOME")
+    if env:
+        return Path(env)
+    return Path.home() / ".codex"
+
+
 def get_legacy_backup_root() -> Path:
     """Return the legacy (pre-XDG) backup root: ``~/.claude-swap-backup``."""
     return Path.home() / LEGACY_BACKUP_DIRNAME
