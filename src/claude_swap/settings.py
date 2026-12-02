@@ -2,8 +2,8 @@
 
 One versioned JSON file for user-tunable claude-swap preferences, written
 atomically with the backup dir's 0600/0700 modes. v1 carries the
-``autoswitch``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other sections can
-be added additively.
+``autoswitch``, ``ui``, ``run``, ``updates``, ``usage`` and ``fallback``
+sections; other sections can be added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
 
 Reading is forgiving — a missing or corrupt file yields defaults with a logged
@@ -33,6 +33,8 @@ SETTINGS_FILENAME = "settings.json"
 AUTOSWITCH_STRATEGIES = (
     "best", "weekly-first", "consume-first", "priority-consume-first",
 )
+# The plans `cswap go` can run a task on, in the default fallback order.
+FALLBACK_PLANS = ("claude", "codex", "gemini")
 
 _logger = logging.getLogger("claude-swap")
 
@@ -132,12 +134,28 @@ class UsageSettings:
     fable_probe: bool = False
 
 
+@dataclass(frozen=True)
+class FallbackSettings:
+    """Cross-plan fallback for ``cswap go`` (``fallback`` section).
+
+    ``order`` is the order the plans are tried in; a plan left out of it is
+    never used. ``threshold`` is the percent used at which a Codex or Gemini
+    window counts as spent: such a plan has room while every account-wide
+    window is under it. Claude accounts are judged on their own switch lines
+    (``autoswitch.threshold`` and the per-account ones) instead.
+    """
+
+    order: tuple[str, ...] = FALLBACK_PLANS
+    threshold: float = 95.0
+
+
 _SECTION_DEFAULT_SOURCES = {
     "autoswitch": AutoSwitchSettings,
     "ui": UiSettings,
     "run": RunSettings,
     "updates": UpdateSettings,
     "usage": UsageSettings,
+    "fallback": FallbackSettings,
 }
 
 
@@ -153,7 +171,9 @@ class SettingSpec:
     section: str  # top-level JSON section ("autoswitch", "ui", "updates", "usage")
     json_key: str  # camelCase key inside the section
     field: str  # snake_case AutoSwitchSettings field
-    kind: str  # "float" | "int" | "bool" | "choice"
+    # "float" | "int" | "bool" | "choice" | "string" | "list" (of ``choices``,
+    # each at most once; a JSON array in the file, a comma list on the CLI)
+    kind: str
     lo: float | None = None
     hi: float | None = None
     choices: tuple[str, ...] = ()
@@ -233,6 +253,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "usage", "fableProbe", "fable_probe", "bool",
             help="With usage.headerProbe, also read Fable's weekly limit from a 1-token Fable request (opt-in: uses Fable quota)",
+        ),
+        SettingSpec(
+            "fallback", "order", "order", "list", choices=FALLBACK_PLANS,
+            help="Plans cswap go runs a task on, in order; leave one out to never use it",
+        ),
+        SettingSpec(
+            "fallback", "threshold", "threshold", "float", 50.0, 100.0,
+            help="A Codex or Gemini plan has room while every account-wide window is under this pct",
         ),
     )
 }
@@ -541,6 +569,48 @@ def load_usage_settings(backup_root: Path) -> UsageSettings:
     return UsageSettings(**values)
 
 
+def _valid_list(value: object, choices: tuple[str, ...]) -> bool:
+    """A non-empty list of ``choices``, none of them twice."""
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(item, str) and item in choices for item in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def load_fallback_settings(backup_root: Path) -> FallbackSettings:
+    """Load the fallback section; missing/corrupt file → defaults, a bad
+    order → the default order, and the threshold clamped into its range."""
+    raw = _read_raw(settings_path(backup_root))
+    section = raw.get("fallback")
+    default = FallbackSettings()
+    if not isinstance(section, dict):
+        return default
+    order_spec = SETTING_SPECS["fallback.order"]
+    order: tuple[str, ...] = default.order
+    if order_spec.json_key in section:
+        value = section[order_spec.json_key]
+        if _valid_list(value, order_spec.choices):
+            order = tuple(value)
+        else:
+            _logger.warning(
+                "settings.json: fallback.order must be a list of %s, each at "
+                "most once, got %r; using %s",
+                ", ".join(order_spec.choices), value, ",".join(default.order),
+            )
+    threshold_spec = SETTING_SPECS["fallback.threshold"]
+    threshold = section.get(threshold_spec.json_key, default.threshold)
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or (isinstance(threshold, float) and not math.isfinite(threshold))
+    ):
+        threshold = default.threshold
+    threshold = float(min(max(threshold, threshold_spec.lo), threshold_spec.hi))
+    return FallbackSettings(order=order, threshold=threshold)
+
+
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
     path = settings_path(backup_root)
@@ -602,6 +672,15 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
                 f"'cswap config unset {spec.dotted}' to clear it"
             )
         return value
+    if spec.kind == "list":
+        items = [part.strip().lower() for part in raw_value.split(",") if part.strip()]
+        if not _valid_list(items, spec.choices):
+            raise ConfigError(
+                f"{spec.dotted} expects a comma-separated list of "
+                f"{', '.join(spec.choices)}, each at most once, "
+                f"got '{raw_value}'"
+            )
+        return items
     try:
         value = int(raw_value) if spec.kind == "int" else float(raw_value)
     except ValueError:
@@ -630,6 +709,8 @@ def format_setting_value(value) -> str:
         return "(none)"
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(item) for item in value)
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value)
@@ -715,6 +796,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),
         "usage": load_usage_settings(backup_root),
+        "fallback": load_fallback_settings(backup_root),
     }
     rows = []
     for spec in SETTING_SPECS.values():

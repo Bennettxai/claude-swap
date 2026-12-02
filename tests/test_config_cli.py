@@ -55,9 +55,11 @@ class TestConfigList:
             "updates.check",
             "usage.headerProbe",
             "usage.fableProbe",
+            "fallback.order",
+            "fallback.threshold",
         ):
             assert key in out
-        assert out.count("(default)") == 15
+        assert out.count("(default)") == 17
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -84,7 +86,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 15
+        assert len(by_key) == 17
         assert by_key["autoswitch.threshold"]["value"] == 90.0
         assert by_key["autoswitch.threshold"]["isSet"] is False
         # An unset weekly line reports null, not the threshold it falls back
@@ -410,3 +412,20 @@ class TestWeeklyThresholdConfig:
                 cli.main()
         assert captured["settings"].threshold == 85.0
         assert captured["settings"].weekly_threshold == 97.0
+
+
+class TestConfigFallback:
+    def test_order_prints_as_the_comma_list_it_is_set_with(self, temp_home, capsys):
+        code, out, _ = _run(["get", "fallback.order"], capsys)
+        assert (code, out.strip()) == (0, "claude,codex,gemini")
+        code, out, _ = _run(["set", "fallback.order", "codex,gemini"], capsys)
+        assert (code, out.strip()) == (0, "fallback.order = codex,gemini")
+        code, out, _ = _run(["get", "fallback.order", "--json"], capsys)
+        assert json.loads(out)["value"] == ["codex", "gemini"]
+        code, out, _ = _run(["unset", "fallback.order"], capsys)
+        assert "default: claude,codex,gemini" in out
+
+    def test_a_plan_cswap_cannot_run_is_refused(self, temp_home, capsys):
+        code, _, err = _run(["set", "fallback.order", "claude,copilot"], capsys)
+        assert code == 1
+        assert "claude, codex, gemini" in err

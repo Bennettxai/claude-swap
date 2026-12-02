@@ -1014,6 +1014,7 @@ Examples:
   cswap config set autoswitch.threshold 80
   cswap config set autoswitch.weeklyThreshold 97  # own line for the 7d/per-model windows
   cswap config unset autoswitch.threshold   # back to the default
+  cswap config set fallback.order claude,gemini   # cswap go never uses Codex
   cswap config path                         # where settings.json lives
         """,
     )

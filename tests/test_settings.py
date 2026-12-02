@@ -17,6 +17,7 @@ from claude_swap.settings import (
     SETTING_SPECS,
     atomic_write_json,
     AutoSwitchSettings,
+    FallbackSettings,
     RunSettings,
     UiSettings,
     UnrecognizedKey,
@@ -24,6 +25,7 @@ from claude_swap.settings import (
     UsageSettings,
     effective_settings,
     explicit_share_history,
+    load_fallback_settings,
     load_run_settings,
     load_settings,
     load_ui_settings,
@@ -309,6 +311,70 @@ class TestUsageSettings:
         assert "usage.fableProbe must be true or false" in caplog.text
 
 
+class TestFallbackSettings:
+    def test_missing_file_falls_back_claude_codex_gemini_at_95(self, tmp_path: Path):
+        assert load_fallback_settings(tmp_path) == FallbackSettings(
+            order=("claude", "codex", "gemini"), threshold=95.0
+        )
+
+    def test_reads_an_order_and_a_threshold(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"fallback": {"order": ["codex", "claude"], "threshold": 80}})
+        )
+        assert load_fallback_settings(tmp_path) == FallbackSettings(
+            order=("codex", "claude"), threshold=80.0
+        )
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["claude,codex", [], ["claude", "copilot"], ["claude", "claude"], [1, 2], None],
+    )
+    def test_a_bad_order_falls_back_to_the_default(self, tmp_path: Path, bad, caplog):
+        settings_path(tmp_path).write_text(json.dumps({"fallback": {"order": bad}}))
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            loaded = load_fallback_settings(tmp_path)
+        assert loaded.order == ("claude", "codex", "gemini")
+        assert "fallback.order" in caplog.text
+
+    def test_threshold_is_clamped_and_a_bad_type_is_the_default(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"fallback": {"threshold": 500}}))
+        assert load_fallback_settings(tmp_path).threshold == 100.0
+        settings_path(tmp_path).write_text(json.dumps({"fallback": {"threshold": 1}}))
+        assert load_fallback_settings(tmp_path).threshold == 50.0
+        settings_path(tmp_path).write_text(json.dumps({"fallback": {"threshold": "x"}}))
+        assert load_fallback_settings(tmp_path).threshold == 95.0
+        settings_path(tmp_path).write_text(json.dumps({"fallback": {"threshold": True}}))
+        assert load_fallback_settings(tmp_path).threshold == 95.0
+
+    def test_set_order_takes_a_comma_list_and_stores_an_array(self, tmp_path: Path):
+        assert set_setting(tmp_path, "fallback.order", " Codex, gemini ") == [
+            "codex", "gemini",
+        ]
+        raw = json.loads(settings_path(tmp_path).read_text())
+        assert raw == {"schemaVersion": 1, "fallback": {"order": ["codex", "gemini"]}}
+        assert load_fallback_settings(tmp_path).order == ("codex", "gemini")
+        assert unset_setting(tmp_path, "fallback.order") is True
+        assert load_fallback_settings(tmp_path).order == ("claude", "codex", "gemini")
+
+    @pytest.mark.parametrize("bad", ["", " , ", "claude,copilot", "claude,claude"])
+    def test_set_order_rejects_what_it_cannot_run(self, tmp_path: Path, bad):
+        with pytest.raises(ConfigError, match="fallback.order"):
+            set_setting(tmp_path, "fallback.order", bad)
+        assert not settings_path(tmp_path).exists()
+
+    def test_set_threshold(self, tmp_path: Path):
+        assert set_setting(tmp_path, "fallback.threshold", "90") == 90.0
+        assert load_fallback_settings(tmp_path).threshold == 90.0
+        with pytest.raises(ConfigError):
+            set_setting(tmp_path, "fallback.threshold", "20")
+
+    def test_effective_settings_lists_the_section(self, tmp_path: Path):
+        set_setting(tmp_path, "fallback.order", "gemini")
+        rows = {spec.dotted: (value, is_set) for spec, value, is_set in effective_settings(tmp_path)}
+        assert rows["fallback.order"] == (("gemini",), True)
+        assert rows["fallback.threshold"] == (95.0, False)
+
+
 class TestSettingSpecs:
     def test_registry_covers_every_dataclass_field(self):
         by_section: dict[str, set[str]] = {}
@@ -329,6 +395,9 @@ class TestSettingSpecs:
         assert by_section["usage"] == {
             f.name for f in UsageSettings.__dataclass_fields__.values()
         }
+        assert by_section["fallback"] == {
+            f.name for f in FallbackSettings.__dataclass_fields__.values()
+        }
 
     def test_defaults_match_dataclass(self):
         sources = {
@@ -337,6 +406,7 @@ class TestSettingSpecs:
             "run": RunSettings(),
             "updates": UpdateSettings(),
             "usage": UsageSettings(),
+            "fallback": FallbackSettings(),
         }
         for spec in SETTING_SPECS.values():
             assert spec.default == getattr(sources[spec.section], spec.field)
