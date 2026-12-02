@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from claude_swap import __version__
-from claude_swap import cli
+from claude_swap import cli, paths
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.printer import warning
 from claude_swap.settings import set_setting
@@ -2761,10 +2761,140 @@ class TestRingsCommand:
                 cli.main()
         assert excinfo.value.code == 2
 
-    def test_main_help_lists_rings(self, capsys):
+    def test_main_help_lists_rings_and_go(self, capsys):
         with patch.object(sys, "argv", ["claude-swap", "help"]):
             with pytest.raises(SystemExit) as excinfo:
                 cli.main()
         assert excinfo.value.code == 0
         out = capsys.readouterr().out
         assert "rings " in out
+        assert "go [prompt] [-- ...]" in out
+
+
+class TestGoCommand:
+    """`cswap go`: the supervisor wired to the real switcher, settings and paths."""
+
+    class FakeSupervisor:
+        instances: list = []
+        code = 0
+        raises: BaseException | None = None
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            type(self).instances.append(self)
+
+        def run(self):
+            self.kwargs["say"]("a line from the supervisor")
+            print("a stray print")
+            if type(self).raises is not None:
+                raise type(self).raises
+            return type(self).code
+
+    @pytest.fixture(autouse=True)
+    def _fresh_fake(self):
+        self.FakeSupervisor.instances = []
+        self.FakeSupervisor.code = 0
+        self.FakeSupervisor.raises = None
+
+    def _run(self, argv):
+        with patch("claude_swap.fallback.Supervisor", self.FakeSupervisor), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "go", *argv]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        return excinfo.value.code
+
+    def test_exits_with_the_supervisors_code(self, temp_home):
+        self.FakeSupervisor.code = 7
+        assert self._run([]) == 7
+
+    def test_the_prompt_and_the_claude_arguments_are_passed_on(self, temp_home):
+        self._run(["fix the tests", "--", "--model", "opus"])
+        (supervisor,) = self.FakeSupervisor.instances
+        assert supervisor.kwargs["prompt"] == "fix the tests"
+        assert supervisor.kwargs["claude_args"] == ["--model", "opus"]
+
+    def test_with_nothing_given_claude_starts_bare(self, temp_home):
+        self._run([])
+        (supervisor,) = self.FakeSupervisor.instances
+        assert supervisor.kwargs["prompt"] is None
+        assert supervisor.kwargs["claude_args"] == []
+
+    def test_wired_to_the_real_pieces(self, temp_home, monkeypatch, tmp_path):
+        from claude_swap import fallback
+
+        monkeypatch.chdir(tmp_path)
+        self._run([])
+        kwargs = self.FakeSupervisor.instances[0].kwargs
+        assert isinstance(kwargs["claude"], fallback.ClaudeSide)
+        assert kwargs["read_plan"] is fallback.read_plan
+        assert kwargs["config_home"] == paths.get_claude_config_home()
+        assert kwargs["cwd"] == str(tmp_path)
+
+    def test_the_fallback_settings_come_from_settings_json(self, temp_home):
+        backup = paths.get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        (backup / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "fallback": {"order": ["claude", "gemini"], "threshold": 80},
+        }))
+        self._run([])
+        settings = self.FakeSupervisor.instances[0].kwargs["settings"]
+        assert settings.order == ("claude", "gemini")
+        assert settings.threshold == 80.0
+
+    def test_stdout_is_left_to_the_agent(self, temp_home, capsys):
+        self._run([])
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "a line from the supervisor" in captured.err
+        assert "a stray print" in captured.err
+
+    @pytest.mark.parametrize(
+        "flag",
+        ["--resume", "-r", "--continue", "-c", "--session-id", "--fork-session",
+         "--resume=abc", "--session-id=abc"],
+    )
+    def test_a_session_flag_for_claude_is_refused(self, temp_home, flag, capsys):
+        assert self._run(["--", flag, "abc"]) == 2
+        assert self.FakeSupervisor.instances == []
+        assert "own session" in capsys.readouterr().err
+
+    def test_the_terminal_is_put_back_after_the_run(self, temp_home):
+        restore = MagicMock(side_effect=lambda run: run())
+        with patch("claude_swap.fallback.restore_terminal_after", restore):
+            self._run([])
+        restore.assert_called_once()
+
+    def test_an_interrupt_exits_130(self, temp_home):
+        self.FakeSupervisor.raises = KeyboardInterrupt()
+        assert self._run([]) == 130
+
+    def test_a_switcher_error_exits_1(self, temp_home, capsys):
+        from claude_swap.exceptions import ConfigError
+
+        with patch("claude_swap.cli.ClaudeAccountSwitcher", side_effect=ConfigError("nope")):
+            assert self._run([]) == 1
+        assert self.FakeSupervisor.instances == []
+        assert "nope" in capsys.readouterr().err
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="root guard is POSIX-only")
+    def test_refuses_root(self, temp_home, capsys):
+        with patch("claude_swap.fallback.Supervisor", self.FakeSupervisor), \
+             patch("os.geteuid", return_value=0, create=True), \
+             patch.object(ClaudeAccountSwitcher, "_is_running_in_container", return_value=False), \
+             patch.object(sys, "argv", ["claude-swap", "go"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 1
+        assert self.FakeSupervisor.instances == []
+        assert "root" in capsys.readouterr().err
+
+    def test_help(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "go", "--help"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 0
+        out = capsys.readouterr().out
+        assert "fallback.order" in out
+        assert "cswap go -- --model opus" in out

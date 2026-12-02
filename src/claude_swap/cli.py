@@ -1021,6 +1021,96 @@ def _rings_command(argv: list[str]) -> None:
         print(rings.render_plans(rows, width=shutil.get_terminal_size().columns))
 
 
+# Claude Code flags that pick a session: `cswap go` passes its own.
+_GO_SESSION_FLAGS = frozenset(
+    {"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session"}
+)
+
+
+def _go_command(argv: list[str]) -> None:
+    """Handle `cswap go [PROMPT] [-- <claude args>]`.
+
+    Runs ``fallback.Supervisor`` in the foreground and exits with the code
+    it returns: the agent's own exit code, or ``fallback.EXIT_NO_PLAN``.
+    Like `run`, stdout belongs to the agent, so everything cswap prints on
+    the way goes to stderr. Arguments after `--` go to claude only; the
+    ones that choose a session are refused, because the supervisor starts
+    and resumes its own.
+    """
+    if "--" in argv:
+        split = argv.index("--")
+        head, tail = argv[:split], argv[split + 1 :]
+    else:
+        head, tail = argv, []
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} go",
+        usage="%(prog)s [prompt] [--debug] [-- <claude args>]",
+        description=(
+            "Run Claude Code in this terminal and keep the task going when its\n"
+            "plan runs out: on a usage limit, another Claude account resumes the\n"
+            "same conversation; with none left, Codex and then Gemini (Antigravity)\n"
+            "take over from a brief of the task. The plans and their order are\n"
+            "the fallback.order setting."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap go
+  cswap go "fix the failing tests"
+  cswap go -- --model opus           # arguments after -- go to claude
+  cswap config set fallback.order claude,gemini
+        """,
+    )
+    parser.add_argument(
+        "prompt",
+        nargs="?",
+        help="The task. Claude gets it as its first message, Codex or Gemini "
+        "when one of them starts the task",
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(head)
+    for arg in tail:
+        if arg.split("=", 1)[0] in _GO_SESSION_FLAGS:
+            parser.error(
+                f"{arg.split('=', 1)[0]} cannot be passed to claude here: "
+                "cswap go starts and resumes its own session"
+            )
+
+    with contextlib.redirect_stdout(sys.stderr):
+        code = _go_launch(args, tail)
+    sys.exit(code)
+
+
+def _go_launch(args: argparse.Namespace, tail: list[str]) -> int:
+    """Build the supervisor for `cswap go`, run it, and return the exit code."""
+    from claude_swap import fallback
+    from claude_swap.settings import load_fallback_settings, load_settings
+
+    def say(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        supervisor = fallback.Supervisor(
+            claude=fallback.ClaudeSide(switcher, load_settings(switcher.backup_dir)),
+            read_plan=fallback.read_plan,
+            settings=load_fallback_settings(switcher.backup_dir),
+            say=say,
+            config_home=paths.get_claude_config_home(),
+            cwd=os.getcwd(),
+            prompt=args.prompt,
+            claude_args=tail,
+        )
+        return fallback.restore_terminal_after(supervisor.run)
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
 def _config_command(argv: list[str]) -> None:
     """Handle `cswap config [list|get KEY|set KEY VALUE|unset KEY|path]`.
 
@@ -1511,6 +1601,9 @@ def main() -> None:
     if argv and argv[0] == "rings":
         _rings_command(argv[1:])
         return
+    if argv and argv[0] == "go":
+        _go_command(argv[1:])
+        return  # only reachable in tests where sys.exit is mocked
     if len(sys.argv) > 1 and sys.argv[1] == "config":
         _config_command(sys.argv[2:])
         return
@@ -1582,6 +1675,7 @@ Commands:
   %(prog)s swap <a> <b>               exchange two accounts' slot numbers
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s auto                       auto-switch when nearing rate limits
+  %(prog)s go [prompt] [-- ...]       run claude; at a limit, carry on elsewhere
   %(prog)s rings                      usage rings: Claude accounts, Codex, Gemini
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
