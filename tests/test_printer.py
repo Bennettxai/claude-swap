@@ -102,6 +102,16 @@ class TestStyling:
         assert "(active)" in result
 
 
+    def test_reddened_with_colors_enabled(self, monkeypatch):
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        assert printer.reddened("full") == "\033[31mfull\033[0m"
+
+    def test_reddened_with_colors_disabled(self, monkeypatch):
+        monkeypatch.setenv("NO_COLOR", "1")
+        assert printer.reddened("full") == "full"
+
+
 class TestThemePalette:
     """Tests for set_theme and the per-theme color palette."""
 
