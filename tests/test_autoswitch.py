@@ -7986,3 +7986,153 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+def _tick_rejected(h: EngineHarness, usage: dict, rejected: dict) -> TickOutcome:
+    entries = {num: _entry_for(value, h.clock.now) for num, value in usage.items()}
+    with patch.object(h.switcher, "usage_entries_by_account", return_value=entries):
+        return h.engine.tick(rejected=rejected)
+
+
+def _room(h: EngineHarness, usage: dict, **kwargs) -> dict:
+    entries = {num: _entry_for(value, h.clock.now) for num, value in usage.items()}
+    with patch.object(h.switcher, "usage_entries_by_account", return_value=entries):
+        return h.engine.room_by_account(**kwargs)
+
+
+class TestRejectedAccounts:
+    """``tick(rejected=...)``: accounts the caller watched Claude Code refuse."""
+
+    def test_a_rejected_active_account_is_left_whatever_the_store_holds(self, harness):
+        usage = {"1": _usage(50), "2": _usage(30), "3": _usage(10)}
+        assert harness.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        assert harness.active_number() == 1
+
+        outcome = _tick_rejected(harness, usage, {"1": _iso_at(harness.clock.now + 3600)})
+
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+        switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "at-limit"
+
+    def test_it_does_not_wait_for_the_cooldown(self, harness):
+        harness.engine._mutate_state(
+            lambda s: s.update(lastSwitchAt=harness.clock() - 10)
+        )
+        outcome = _tick_rejected(
+            harness, {"1": _usage(92), "2": _usage(85), "3": _usage(99)}, {"1": None}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    def test_an_unreadable_active_account_is_left_at_once(self, harness):
+        outcome = _tick_rejected(
+            harness, {"1": None, "2": _usage(20), "3": _usage(60)}, {"1": None}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    def test_a_rejected_candidate_is_never_the_target(self, harness):
+        outcome = _tick_rejected(
+            harness,
+            {"1": _usage(40), "2": _usage(60), "3": _usage(5)},
+            {"1": None, "3": None},
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    def test_every_other_account_rejected_blocks(self, harness):
+        outcome = _tick_rejected(
+            harness,
+            {"1": _usage(40), "2": _usage(60), "3": _usage(5)},
+            {"1": None, "2": None, "3": None},
+        )
+        assert outcome is TickOutcome.BLOCKED
+        assert harness.active_number() == 1
+
+    def test_the_rejection_lasts_one_tick(self, harness):
+        usage = {"1": _usage(50), "2": _usage(30), "3": _usage(10)}
+        _tick_rejected(harness, usage, {"1": None})
+        assert harness.active_number() == 3
+        harness.events.clear()
+        # Account 3 is now active at 10%: a plain tick stays.
+        assert harness.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        assert [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)] == [
+            "below-threshold"
+        ]
+
+    def test_an_account_the_engine_does_not_manage_is_ignored(self, harness):
+        usage = {"1": _usage(50), "2": _usage(30), "3": _usage(10)}
+        assert _tick_rejected(harness, usage, {"9": None}) is TickOutcome.NO_ACTION
+
+    def test_the_reset_is_when_the_account_reads_as_recovering(self, harness):
+        reset = _iso_at(harness.clock.now + 1800)
+        later = _iso_at(harness.clock.now + 7200)
+        outcome = _tick_rejected(
+            harness,
+            {"1": _usage(50), "2": _usage(100, later), "3": _usage(100, later)},
+            {"1": reset},
+        )
+        assert outcome is TickOutcome.BLOCKED
+        exhausted = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
+        assert exhausted.earliest_reset_at == reset
+
+
+class TestRoomByAccount:
+    """``room_by_account``: who sits under their own switch lines."""
+
+    def test_under_over_and_unreadable(self, harness):
+        room = _room(harness, {"1": _usage(50), "2": _usage(90), "3": None})
+        assert room == {"1": True, "2": False, "3": None}
+
+    def test_each_account_is_judged_on_its_own_line(self, harness):
+        harness.switcher.set_account_threshold("2", 95)
+        harness.switcher.set_account_threshold("3", 40)
+        room = _room(harness, {"1": _usage(50), "2": _usage(92), "3": _usage(45)})
+        assert room == {"1": True, "2": True, "3": False}
+
+    def test_the_weekly_line_governs_the_weekly_window(self, temp_home):
+        h = EngineHarness(temp_home, threshold=80, weekly_threshold=98)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        weekly = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 95.0}}
+        room = _room(h, {"1": weekly, "2": _usage(85)})
+        assert room == {"1": True, "2": False}
+
+    def test_a_rejected_account_has_no_room(self, harness):
+        usage = {"1": _usage(50), "2": _usage(30), "3": None}
+        room = _room(harness, usage, rejected={"1": None, "3": None})
+        assert room == {"1": False, "2": True, "3": False}
+
+    def test_only_accounts_the_engine_could_run_on_are_listed(self, harness):
+        harness.switcher.set_account_disabled("3", True)
+        harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+        room = _room(harness, {"1": _usage(50), "2": _usage(30), "3": _usage(10)})
+        assert room == {"1": True}
+
+    def test_the_live_login_is_listed_even_when_held_out_of_rotation(self, harness):
+        harness.switcher.set_account_disabled("1", True)
+        room = _room(harness, {"1": _usage(50), "2": _usage(30), "3": _usage(10)})
+        assert room == {"1": True, "2": True, "3": True}
+
+    def test_it_reads_on_demand_and_switches_nothing(self, harness):
+        entries = {
+            num: _entry_for(_usage(99), harness.clock.now) for num in ("1", "2", "3")
+        }
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value=entries
+        ) as collect:
+            harness.engine.room_by_account()
+        collect.assert_called_once_with()
+        assert harness.active_number() == 1
+        assert harness.events == []
+
+    def test_a_failed_read_is_no_answer_not_an_exception(self, harness):
+        from claude_swap.exceptions import ClaudeSwitchError
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account",
+            side_effect=ClaudeSwitchError("locked"),
+        ):
+            assert harness.engine.room_by_account() == {}

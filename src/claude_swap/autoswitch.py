@@ -32,6 +32,14 @@ a 429 that keeps the active account's usage from being refreshed, the engine
 instead leaves only for an account it has just measured with room to spare
 (``_active_reading_blind``).
 
+A caller that has watched Claude Code refuse an account for usage, as
+``cswap go`` does in a session's transcript, names it in ``tick(rejected=...)``.
+The account then reads as at its limit for that tick (the ``rejected``
+window of ``oauth.relevant_windows``) whatever the store holds, because a
+stored reading can be minutes behind the refusal and would otherwise say
+"below the line, stay". ``room_by_account`` answers, on the same lines and
+readings, which accounts sit under their own switch lines.
+
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
 read-modify-write under a dedicated file lock.
@@ -792,6 +800,9 @@ class AutoSwitchEngine:
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
+        # Accounts the caller of this tick saw refused, number -> when the
+        # refusal ends (ISO) or None. Set for the length of one call.
+        self._rejected: dict[str, str | None] = {}
 
     # -- state file ---------------------------------------------------------
 
@@ -990,8 +1001,18 @@ class AutoSwitchEngine:
 
     # -- tick -----------------------------------------------------------------
 
-    def tick(self) -> TickOutcome:
-        """Evaluate once: poll usage, maybe switch. Never raises."""
+    def tick(
+        self, *, rejected: Mapping[str, str | None] | None = None
+    ) -> TickOutcome:
+        """Evaluate once: poll usage, maybe switch. Never raises.
+
+        ``rejected`` maps the number of each account the caller has just
+        seen Claude Code refuse for usage to when the refusal ends (an ISO
+        time, or None when unknown). For this tick each reads as at its
+        limit: the active one is left by the at-limit escape, with no
+        cooldown and no unhealthy count, and none of them is a target.
+        """
+        self._rejected = dict(rejected or {})
         try:
             outcome = self._tick_inner()
             self._persist_health_counters(self._health_account)
@@ -1004,6 +1025,74 @@ class AutoSwitchEngine:
                 ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
             )
             return TickOutcome.ERROR
+        finally:
+            self._rejected = {}
+
+    def room_by_account(
+        self, *, rejected: Mapping[str, str | None] | None = None
+    ) -> dict[str, bool | None]:
+        """Whether each account the engine could run on is under its lines.
+
+        True under every one of its own switch lines, False at or over one,
+        None when its usage cannot be read. Covers the live login and every
+        account a tick could pick: switchable, OAuth, not quarantined.
+        ``rejected`` is as for :meth:`tick`. The lines, models and readings
+        are the ones a tick decides with, read on demand like ``cswap
+        list`` (the store decides what is fetched). Switches nothing and
+        emits nothing; a failed read gives an empty answer.
+        """
+        self._rejected = dict(rejected or {})
+        try:
+            settings = self.settings
+            state = self._read_state()
+            quarantine = state.get("quarantine")
+            quarantined = set(quarantine) if isinstance(quarantine, dict) else set()
+            current = self.switcher.current_account_number()
+            numbers = [
+                num
+                for num in self.switcher.switchable_account_numbers()
+                if num not in quarantined
+            ]
+            if current is not None and current not in numbers:
+                numbers.insert(0, current)
+            thresholds = self._resolve_thresholds(settings)
+            usage = self._decision_usage(self.switcher.usage_entries_by_account())
+            room: dict[str, bool | None] = {}
+            for num in numbers:
+                if self.switcher.account_kind_for(num) == "api_key":
+                    continue  # billed per token: no window, so no line
+                binding = self._binding(usage.get(num), settings, thresholds[num])
+                room[num] = None if binding is None else not binding.over
+            return room
+        except ClaudeSwitchError:
+            _logger.debug("room census failed", exc_info=True)
+            return {}
+        finally:
+            self._rejected = {}
+
+    def _decision_usage(
+        self, entries: Mapping[str, UsageEntry]
+    ) -> dict[str, dict | str | None]:
+        """Each account's decision value, with this call's rejections laid over.
+
+        A rejected account keeps what the store read and gains the
+        ``rejected`` window, so every reader of its windows (headroom, the
+        binding window, recovery times) sees it at 100% until the refusal
+        ends. An account without a readable reading becomes that window
+        alone: the refusal is known even where the percentages are not.
+        """
+        usage: dict[str, dict | str | None] = {
+            num: entry.decision_value() for num, entry in entries.items()
+        }
+        for num, resets_at in self._rejected.items():
+            if num not in usage:
+                continue
+            value = usage[num]
+            usage[num] = {
+                **(value if isinstance(value, dict) else {}),
+                "rejected": {"resets_at": resets_at} if resets_at else {},
+            }
+        return usage
 
     def _resolve_thresholds(
         self, settings: AutoSwitchSettings | None = None,
@@ -1552,7 +1641,7 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
 
@@ -1592,7 +1681,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
             decided_now = self.clock()
@@ -2685,7 +2774,7 @@ class AutoSwitchEngine:
             # nomination preserves a valid future plan under the store lock.
             scheduled=not stale_candidate_plan,
         )
-        usage = {num: entry.decision_value() for num, entry in entries.items()}
+        usage = self._decision_usage(entries)
 
         active_value = usage.get(current)
         active_headroom = oauth.account_headroom(
@@ -2748,7 +2837,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
 
         headroom = _headroom_by_account(usage, self._models)
         return entries, usage, headroom
