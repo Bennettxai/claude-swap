@@ -24,7 +24,20 @@ draws and ``cswap go`` falls back across.
 Both readers are read-only: no token is refreshed, written, printed or
 logged, and a failure is a status, never an exception. The request and the
 subprocess runner are arguments, so a caller under test needs neither the
-network nor the binaries.
+network nor the binaries. A plan that cannot be read carries ``fix``, the
+one command that mends it, when there is one.
+
+**The CLIs.** :data:`MIN_VERSIONS` is the oldest release of each CLI that
+cswap has been checked against: Claude Code 2.1.334 for the ``--session-id``
+and ``--resume`` lines ``cswap go`` runs, Codex CLI 0.172.0 for ``codex
+[PROMPT]`` and the usage endpoint, and Antigravity 1.1.11, the first whose
+print mode answers ``/usage`` (measured on 1.5.20). Each prints its version
+its own way (``2.1.335 (Claude Code)``, ``codex-cli 0.172.0``, ``1.5.21``),
+so :func:`read_version` takes the first ``x.y.z`` it prints. Each signs in
+and updates with its own command (:data:`SIGN_IN`, :data:`UPDATE`), read
+from their ``--help`` on Claude Code 2.1.335, Codex CLI 0.172.0 and
+Antigravity 1.5.21: Antigravity has no login subcommand and signs in when
+``agy`` starts.
 """
 
 from __future__ import annotations
@@ -61,13 +74,32 @@ STATUS_TOKEN_EXPIRED = "token_expired"
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_NOT_INSTALLED = "not_installed"
 
+#: The command each provider runs as.
+CLI = {CLAUDE: "claude", CODEX: "codex", GEMINI: "agy"}
+#: Each provider's own sign-in, run in the foreground by ``cswap plans login``.
+SIGN_IN = {
+    CLAUDE: ("claude", "auth", "login"),
+    CODEX: ("codex", "login"),
+    GEMINI: ("agy",),
+}
+#: Each provider's own update command.
+UPDATE = {CLAUDE: "claude update", CODEX: "codex update", GEMINI: "agy update"}
+#: The command that mends a Claude login only a new sign-in can fix.
+CLAUDE_SIGN_IN_FIX = "cswap plans login claude"
+VERSION_TIMEOUT_S = 5.0
+# The first x.y.z a CLI prints for --version.
+_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_TIMEOUT_S = 5.0
 CODEX_EXPIRED_DETAIL = "Codex token expired: run `codex` to refresh it"
+_CODEX_SIGNED_OUT = "not signed in: run `codex login`"
 NO_CLAUDE_ACCOUNT_DETAIL = "no subscription account added: run `cswap add`"
 
 # First Antigravity release whose print mode answers /usage itself.
 AGY_MIN_VERSION = (1, 1, 11)
+#: The oldest release of each CLI cswap has been checked against (module docstring).
+MIN_VERSIONS = {CLAUDE: (2, 1, 334), CODEX: (0, 172, 0), GEMINI: AGY_MIN_VERSION}
 AGY_VERSION_TIMEOUT_S = 3.0
 # agy 1.5.20 answered /usage in 5.6 to 8.2 s on a MacBook (measured 2026-12-02).
 AGY_USAGE_TIMEOUT_S = 20.0
@@ -108,6 +140,8 @@ class PlanUsage:
     readable) or ``not_installed`` (its CLI is not on PATH). ``account`` is
     the login's email where known. ``active`` and ``age_seconds`` are set on
     Claude rows only: the live login, and how old the stored reading is.
+    ``signed_out`` says that no login is there to read with, and ``fix`` is
+    the command that mends what ``detail`` describes, when one does.
     """
 
     provider: str
@@ -119,26 +153,74 @@ class PlanUsage:
     account: str | None = None
     active: bool = False
     age_seconds: float | None = None
+    signed_out: bool = False
+    fix: str | None = None
+
+
+def deciding_windows(plan: PlanUsage) -> tuple[PlanWindow, ...]:
+    """The windows a plan's room is judged on: its account-wide ones.
+
+    Gemini's are its ``gemini-*`` buckets when it reports any, because the
+    session started on it runs a Gemini model; the ``3p-*`` buckets meter
+    the other vendors' models inside Antigravity. None for a plan that is
+    not readable.
+    """
+    if plan.status != STATUS_OK:
+        return ()
+    windows = tuple(w for w in plan.windows if not w.scoped)
+    if plan.provider == GEMINI:
+        own = tuple(w for w in windows if w.id.startswith(_GEMINI_OWN_PREFIX))
+        windows = own or windows
+    return windows
 
 
 def has_room(plan: PlanUsage, threshold: float) -> bool | None:
-    """Whether every account-wide window is under ``threshold`` percent.
+    """Whether every deciding window is under ``threshold`` percent.
 
     ``None`` when that cannot be told: the plan is not readable, or it
-    reports no account-wide window. Gemini is judged on its ``gemini-*``
-    buckets when it reports any, because the session started on it runs a
-    Gemini model; the ``3p-*`` buckets meter the other vendors' models
-    inside Antigravity.
+    reports no account-wide window (:func:`deciding_windows`).
     """
-    if plan.status != STATUS_OK:
-        return None
-    windows = [w for w in plan.windows if not w.scoped]
-    if plan.provider == GEMINI:
-        own = [w for w in windows if w.id.startswith(_GEMINI_OWN_PREFIX)]
-        windows = own or windows
+    windows = deciding_windows(plan)
     if not windows:
         return None
     return all(w.used_percent < threshold for w in windows)
+
+
+@dataclass(frozen=True)
+class CliVersion:
+    """A provider's CLI as found on this machine.
+
+    ``path`` is None when it is not on PATH; ``version`` is None when it
+    did not say, and ``text`` is that version as printed (``2.1.335``).
+    """
+
+    path: str | None
+    version: tuple[int, ...] | None = None
+    text: str | None = None
+
+
+def read_version(
+    provider: str, *, run: Run = spawn.run, which: Which = shutil.which
+) -> CliVersion:
+    """Find a provider's CLI and ask it its version. Never raises."""
+    path = which(CLI[provider])
+    if path is None:
+        return CliVersion(None)
+    try:
+        done = run(
+            [path, "--version"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            cwd=tempfile.gettempdir(), timeout=VERSION_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return CliVersion(path)
+    match = _VERSION.search(done.stdout or "")
+    if match is None:
+        return CliVersion(path)
+    return CliVersion(
+        path, tuple(int(part) for part in match.groups()), match.group(0)
+    )
+
 
 
 def plan_to_json(plan: PlanUsage) -> dict:
@@ -220,8 +302,16 @@ def claude_plans(snapshot: AccountsSnapshot) -> list[PlanUsage]:
         )
         sentinel = acc.usage.sentinel
         if sentinel in (USAGE_TOKEN_EXPIRED, USAGE_RELOGIN_REQUIRED):
+            # An expired token is refreshed on a later pass; a dead refresh
+            # token needs the account signed in again.
+            relogin = sentinel == USAGE_RELOGIN_REQUIRED
             rows.append(
-                PlanUsage(status=STATUS_TOKEN_EXPIRED, detail=sentinel, **base)
+                PlanUsage(
+                    status=STATUS_TOKEN_EXPIRED, detail=sentinel,
+                    signed_out=relogin,
+                    fix=CLAUDE_SIGN_IN_FIX if relogin else None,
+                    **base,
+                )
             )
             continue
         windows = () if sentinel else _claude_windows(acc.usage.last_good)
@@ -300,7 +390,10 @@ def read_codex(
         )
     token, account_id, problem = _codex_login(home or paths.get_codex_home())
     if token is None:
-        return PlanUsage(CODEX, "Codex", status=STATUS_UNAVAILABLE, detail=problem)
+        return PlanUsage(
+            CODEX, "Codex", status=STATUS_UNAVAILABLE, detail=problem,
+            signed_out=problem == _CODEX_SIGNED_OUT, fix="codex login",
+        )
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "claude-swap/1.0"}
     if account_id:
         headers["chatgpt-account-id"] = account_id
@@ -314,7 +407,8 @@ def read_codex(
         )
     if status in (401, 403):
         return PlanUsage(
-            CODEX, "Codex", status=STATUS_TOKEN_EXPIRED, detail=CODEX_EXPIRED_DETAIL
+            CODEX, "Codex", status=STATUS_TOKEN_EXPIRED, detail=CODEX_EXPIRED_DETAIL,
+            fix="codex",
         )
     if status != 200:
         return PlanUsage(
@@ -346,13 +440,13 @@ def _codex_login(home: Path) -> tuple[str | None, str | None, str]:
     try:
         auth = json.loads((home / "auth.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None, None, "not signed in: run `codex login`"
+        return None, None, _CODEX_SIGNED_OUT
     tokens = auth.get("tokens") if isinstance(auth, dict) else None
     token = tokens.get("access_token") if isinstance(tokens, dict) else None
     if not isinstance(token, str) or not token:
         if isinstance(auth, dict) and auth.get("OPENAI_API_KEY"):
             return None, None, "signed in with an API key, which has no plan quota"
-        return None, None, "not signed in: run `codex login`"
+        return None, None, _CODEX_SIGNED_OUT
     account_id = tokens.get("account_id")
     return token, account_id if isinstance(account_id, str) else None, ""
 
@@ -449,14 +543,18 @@ def read_gemini(*, run: Run = spawn.run, which: Which = shutil.which) -> PlanUsa
         version_run = run([agy, "--version"], timeout=AGY_VERSION_TIMEOUT_S, **common)
     except (OSError, subprocess.SubprocessError):
         return unavailable("could not run agy --version")
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", version_run.stdout or "")
+    match = _VERSION.search(version_run.stdout or "")
     if match is None:
         return unavailable("could not read the agy version")
     version = tuple(int(part) for part in match.groups())
     if version < AGY_MIN_VERSION:
-        return unavailable(
-            f"agy {match.group(0)} cannot report usage; "
-            f"{'.'.join(map(str, AGY_MIN_VERSION))} or newer can"
+        return PlanUsage(
+            GEMINI, "Gemini", status=STATUS_UNAVAILABLE,
+            detail=(
+                f"agy {match.group(0)} cannot report usage; "
+                f"{'.'.join(map(str, AGY_MIN_VERSION))} or newer can"
+            ),
+            fix=UPDATE[GEMINI],
         )
     try:
         usage_run = run(
@@ -475,7 +573,11 @@ def read_gemini(*, run: Run = spawn.run, which: Which = shutil.which) -> PlanUsa
         return unavailable("agy /usage did not print JSON")
     windows = _agy_cli_windows(payload)
     if not windows:
-        return unavailable("agy reported no quota: sign in by running `agy`")
+        return PlanUsage(
+            GEMINI, "Gemini", status=STATUS_UNAVAILABLE,
+            detail="agy reported no quota: sign in by running `agy`",
+            signed_out=True, fix="agy",
+        )
     return PlanUsage(GEMINI, "Gemini", windows=windows)
 
 
@@ -539,7 +641,7 @@ def read_all(
         claude_rows = claude_plans(snapshot.result()) or [
             PlanUsage(
                 CLAUDE, "Claude", status=STATUS_UNAVAILABLE,
-                detail=NO_CLAUDE_ACCOUNT_DETAIL,
+                detail=NO_CLAUDE_ACCOUNT_DETAIL, fix="cswap add",
             )
         ]
         return [*claude_rows, codex_row.result(), gemini_row.result()]

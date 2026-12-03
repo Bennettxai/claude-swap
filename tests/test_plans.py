@@ -572,3 +572,148 @@ class TestReadAll:
         assert [(row.provider, row.status) for row in rows] == [
             ("claude", "unavailable"), ("codex", "unavailable"), ("gemini", "not_installed"),
         ]
+
+
+class TestWhatFixesIt:
+    """``fix`` and ``signed_out``: what a plan that cannot be read needs."""
+
+    @pytest.mark.parametrize("auth", [None, {}, {"tokens": {}}])
+    def test_codex_without_a_login_is_signed_out(self, tmp_path, auth):
+        plan = plans.read_codex(
+            fetch=lambda *a: (200, b"{}"),
+            home=_codex_home(tmp_path, auth), which=_which("codex"),
+        )
+        assert (plan.signed_out, plan.fix) == (True, "codex login")
+
+    def test_codex_on_an_api_key_is_signed_in_but_needs_a_plan_login(self, tmp_path):
+        plan = plans.read_codex(
+            fetch=lambda *a: (200, b"{}"),
+            home=_codex_home(tmp_path, {"OPENAI_API_KEY": "sk-x"}), which=_which("codex"),
+        )
+        assert (plan.signed_out, plan.fix) == (False, "codex login")
+
+    def test_an_expired_codex_token_is_refreshed_by_running_codex(self, tmp_path):
+        plan = plans.read_codex(
+            fetch=lambda *a: (401, b""), home=_signed_in(tmp_path), which=_which("codex"),
+        )
+        assert (plan.signed_out, plan.fix) == (False, "codex")
+
+    def test_a_readable_plan_needs_nothing(self, tmp_path):
+        plan = plans.read_codex(
+            fetch=lambda *a: (200, json.dumps(CODEX_PAYLOAD).encode()),
+            home=_signed_in(tmp_path), which=_which("codex"), clock=lambda: NOW,
+        )
+        assert (plan.signed_out, plan.fix) == (False, None)
+        assert plans.read_gemini(run=_runner(), which=_which("agy")).fix is None
+
+    def test_gemini_with_no_quota_is_signed_out(self):
+        empty = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}}
+        plan = plans.read_gemini(run=_runner(payload=empty), which=_which("agy"))
+        assert (plan.signed_out, plan.fix) == (True, "agy")
+
+    def test_an_old_agy_is_fixed_by_updating_it(self):
+        plan = plans.read_gemini(run=_runner(version="1.1.10"), which=_which("agy"))
+        assert (plan.signed_out, plan.fix) == (False, "agy update")
+
+    def test_a_claude_account_that_needs_a_login_is_signed_out(self):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        snap = AccountsSnapshot(
+            active_number=None,
+            accounts=(
+                _account("1", UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED)),
+                _account("2", UsageEntry(sentinel=USAGE_TOKEN_EXPIRED)),
+            ),
+            taken_at=NOW,
+        )
+        relogin, expired = plans.claude_plans(snap)
+        assert (relogin.signed_out, relogin.fix) == (True, "cswap plans login claude")
+        assert (expired.signed_out, expired.fix) == (False, None)
+
+    def test_no_claude_account_is_fixed_by_cswap_add(self):
+        empty = AccountsSnapshot(active_number=None, accounts=(), taken_at=NOW)
+        (claude, _, _) = plans.read_all(
+            lambda: empty, codex=lambda: _plan("codex"), gemini=lambda: _plan("gemini")
+        )
+        assert (claude.signed_out, claude.fix) == (False, "cswap add")
+
+
+class TestDecidingWindows:
+    def test_the_account_wide_windows(self):
+        plan = _plan(windows=[_w("a", 10), _w("b", 50), _w("x", 99, scoped=True)])
+        assert [w.id for w in plans.deciding_windows(plan)] == ["a", "b"]
+
+    def test_gemini_its_own_buckets_when_it_reports_them(self):
+        plan = _plan("gemini", windows=[_w("gemini-5h", 5), _w("3p-5h", 100)])
+        assert [w.id for w in plans.deciding_windows(plan)] == ["gemini-5h"]
+        other = _plan("gemini", windows=[_w("3p-5h", 100)])
+        assert [w.id for w in plans.deciding_windows(other)] == ["3p-5h"]
+
+    def test_an_unreadable_plan_has_none(self):
+        assert plans.deciding_windows(_plan(status="unavailable")) == ()
+
+
+class TestReadVersion:
+    def _run(self, out: str, calls: list | None = None):
+        def run(cmd, **kwargs):
+            if calls is not None:
+                calls.append((list(cmd), kwargs))
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        return run
+
+    @pytest.mark.parametrize(
+        "provider, out, version",
+        [
+            ("claude", "2.1.335 (Claude Code)\n", (2, 1, 335)),
+            ("codex", "codex-cli 0.172.0\n", (0, 172, 0)),
+            ("gemini", "1.5.21\n", (1, 5, 21)),
+        ],
+    )
+    def test_each_cli_prints_its_version_its_own_way(self, provider, out, version):
+        found = plans.read_version(
+            provider, run=self._run(out), which=_which("claude", "codex", "agy")
+        )
+        assert found.path == f"/usr/local/bin/{plans.CLI[provider]}"
+        assert found.version == version
+        assert found.text == ".".join(map(str, version))
+
+    def test_it_runs_the_binary_found_bounded_and_with_no_terminal(self):
+        calls: list = []
+        plans.read_version("codex", run=self._run("codex-cli 0.172.0", calls), which=_which("codex"))
+        ((cmd, kwargs),) = calls
+        assert cmd == ["/usr/local/bin/codex", "--version"]
+        assert 0 < kwargs["timeout"] <= 10
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["capture_output"] is True
+
+    def test_not_on_path_runs_nothing(self):
+        def run(*a, **k):
+            raise AssertionError("must not run")
+
+        found = plans.read_version("gemini", run=run, which=_which())
+        assert (found.path, found.version) == (None, None)
+
+    def test_a_version_that_cannot_be_read_or_run_is_none(self):
+        def broken(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+        assert plans.read_version("claude", run=self._run("dev build"), which=_which("claude")).version is None
+        found = plans.read_version("claude", run=broken, which=_which("claude"))
+        assert found.path is not None and found.version is None
+
+    def test_the_versions_cswap_needs(self):
+        assert plans.MIN_VERSIONS == {
+            "claude": (2, 1, 334), "codex": (0, 172, 0), "gemini": plans.AGY_MIN_VERSION,
+        }
+        assert plans.AGY_MIN_VERSION == (1, 1, 11)
+
+    def test_each_provider_signs_in_and_updates_with_its_own_cli(self):
+        assert plans.SIGN_IN == {
+            "claude": ("claude", "auth", "login"),
+            "codex": ("codex", "login"),
+            "gemini": ("agy",),
+        }
+        assert plans.UPDATE == {
+            "claude": "claude update", "codex": "codex update", "gemini": "agy update",
+        }
