@@ -139,14 +139,26 @@ class FallbackSettings:
     """Cross-plan fallback for ``cswap go`` (``fallback`` section).
 
     ``order`` is the order the plans are tried in; a plan left out of it is
-    never used. ``threshold`` is the percent used at which a Codex or Gemini
-    window counts as spent: such a plan has room while every account-wide
-    window is under it. Claude accounts are judged on their own switch lines
-    (``autoswitch.threshold`` and the per-account ones) instead.
+    never used. ``disabled`` holds the plans turned off for now (``cswap
+    plans off``): they keep their place in ``order`` but are not used until
+    they are turned on again. ``threshold`` is the percent used at which a
+    Codex or Gemini window counts as spent: such a plan has room while every
+    account-wide window is under it. Claude accounts are judged on their own
+    switch lines (``autoswitch.threshold`` and the per-account ones) instead.
     """
 
     order: tuple[str, ...] = FALLBACK_PLANS
     threshold: float = 95.0
+    disabled: tuple[str, ...] = ()
+
+    @property
+    def rotation(self) -> tuple[str, ...]:
+        """The plans ``cswap go`` may use, in order: ``order`` less the off ones."""
+        return tuple(plan for plan in self.order if plan not in self.disabled)
+
+    def is_off(self, plan: str) -> bool:
+        """Off: turned off, or left out of ``order``."""
+        return plan not in self.rotation
 
 
 _SECTION_DEFAULT_SOURCES = {
@@ -261,6 +273,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "fallback", "threshold", "threshold", "float", 50.0, 100.0,
             help="A Codex or Gemini plan has room while every account-wide window is under this pct",
+        ),
+        SettingSpec(
+            "fallback", "disabled", "disabled", "list", choices=FALLBACK_PLANS,
+            help="Plans turned off for now (cswap plans off); they keep their place in fallback.order",
         ),
     )
 }
@@ -569,11 +585,13 @@ def load_usage_settings(backup_root: Path) -> UsageSettings:
     return UsageSettings(**values)
 
 
-def _valid_list(value: object, choices: tuple[str, ...]) -> bool:
-    """A non-empty list of ``choices``, none of them twice."""
+def _valid_list(
+    value: object, choices: tuple[str, ...], *, empty: bool = False
+) -> bool:
+    """A list of ``choices``, none of them twice; non-empty unless ``empty``."""
     return (
         isinstance(value, list)
-        and bool(value)
+        and (empty or bool(value))
         and all(isinstance(item, str) and item in choices for item in value)
         and len(set(value)) == len(value)
     )
@@ -608,7 +626,90 @@ def load_fallback_settings(backup_root: Path) -> FallbackSettings:
     ):
         threshold = default.threshold
     threshold = float(min(max(threshold, threshold_spec.lo), threshold_spec.hi))
-    return FallbackSettings(order=order, threshold=threshold)
+    disabled_spec = SETTING_SPECS["fallback.disabled"]
+    disabled: tuple[str, ...] = default.disabled
+    if disabled_spec.json_key in section:
+        value = section[disabled_spec.json_key]
+        if _valid_list(value, disabled_spec.choices, empty=True):
+            disabled = tuple(value)
+        else:
+            _logger.warning(
+                "settings.json: fallback.disabled must be a list of %s, each at "
+                "most once, got %r; turning nothing off",
+                ", ".join(disabled_spec.choices), value,
+            )
+    return FallbackSettings(order=order, threshold=threshold, disabled=disabled)
+
+
+def _plan_name(name: str) -> str:
+    plan = name.strip().lower()
+    if plan not in FALLBACK_PLANS:
+        raise ConfigError(
+            f"'{name}' is not a plan cswap can run; the plans are "
+            f"{', '.join(FALLBACK_PLANS)}"
+        )
+    return plan
+
+
+def set_fallback_order(backup_root: Path, names: list[str]) -> FallbackSettings:
+    """Set ``fallback.order`` for ``cswap plans order``; returns the new settings.
+
+    Every plan is named once, except one that is off: an off plan left
+    unnamed keeps a place at the end of the order (so turning it on later
+    has somewhere to put it), and one already left out of the order stays
+    out. A plan that is on and left unnamed is refused, because leaving it
+    out would turn it off without saying so.
+    """
+    plans = [_plan_name(name) for name in names]
+    if not plans:
+        raise ConfigError("name the plans in the order cswap go should use them")
+    for plan in plans:
+        if plans.count(plan) > 1:
+            raise ConfigError(f"{plan} is named twice; name each plan once")
+    current = load_fallback_settings(backup_root)
+    for plan in FALLBACK_PLANS:
+        if plan not in plans and not current.is_off(plan):
+            raise ConfigError(
+                f"{plan} is missing: name every plan, or turn {plan} off first "
+                f"with `cswap plans off {plan}`"
+            )
+    order = plans + [
+        plan for plan in current.order if plan not in plans and plan in current.disabled
+    ]
+    set_setting(backup_root, "fallback.order", ",".join(order))
+    return load_fallback_settings(backup_root)
+
+
+def set_fallback_plan_on(backup_root: Path, name: str, on: bool) -> FallbackSettings:
+    """Turn a plan on or off for ``cswap plans on|off``; returns the new settings.
+
+    Off adds it to ``fallback.disabled`` and leaves ``fallback.order``
+    alone, so it keeps its place. On takes it out of ``disabled`` (removing
+    the key once nothing is off) and, for a plan left out of the order,
+    adds it at the end. Turning off the last plan in rotation is refused:
+    ``cswap go`` would have nothing to run. A plan already in the asked
+    state is left as it is, with no write.
+    """
+    plan = _plan_name(name)
+    current = load_fallback_settings(backup_root)
+    if on:
+        if plan in current.disabled:
+            disabled = [p for p in current.disabled if p != plan]
+            if disabled:
+                set_setting(backup_root, "fallback.disabled", ",".join(disabled))
+            else:
+                unset_setting(backup_root, "fallback.disabled")
+        if plan not in current.order:
+            set_setting(backup_root, "fallback.order", ",".join((*current.order, plan)))
+        return load_fallback_settings(backup_root)
+    if current.is_off(plan):
+        return current
+    if current.rotation == (plan,):
+        raise ConfigError(
+            f"{plan} is the only plan in rotation; at least one plan must stay on"
+        )
+    set_setting(backup_root, "fallback.disabled", ",".join((*current.disabled, plan)))
+    return load_fallback_settings(backup_root)
 
 
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
@@ -710,7 +811,7 @@ def format_setting_value(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (list, tuple)):
-        return ",".join(str(item) for item in value)
+        return ",".join(str(item) for item in value) if value else "(none)"
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value)

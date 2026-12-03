@@ -255,6 +255,16 @@ class TestStart:
         assert rig.read == ["gemini"]
         assert rig.claude.settled == 0
 
+    def test_a_plan_turned_off_is_never_used(self, tmp_path):
+        rig = Rig(
+            tmp_path, FakeClaude(("Claude 1", True)),
+            {"codex": _ok("codex"), "gemini": _ok("gemini")},
+            settings=FallbackSettings(disabled=("claude",)),
+        )
+        rig.run()
+        assert rig.agents.launched == [["codex"]]
+        assert rig.claude.settled == 0
+
     def test_an_unreadable_plan_that_is_installed_is_tried_last(self, tmp_path):
         rig = Rig(
             tmp_path, FakeClaude(("Claude 1", None)),

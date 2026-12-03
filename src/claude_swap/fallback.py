@@ -269,7 +269,7 @@ class Supervisor:
         passed: list[str] = []
         standings: list[str] = []
         unreadable: list[tuple[str, int]] = []
-        for provider in self._settings.order:
+        for provider in self._settings.rotation:
             room, why = self._standing(provider)
             name = _NAMES[provider]
             standings.append(f"{name}: {why}")

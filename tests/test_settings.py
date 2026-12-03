@@ -34,6 +34,8 @@ from claude_swap.settings import (
     log_unrecognized_keys,
     merged_with_cli,
     save_settings,
+    set_fallback_order,
+    set_fallback_plan_on,
     set_setting,
     settings_path,
     unrecognized_keys,
@@ -373,6 +375,146 @@ class TestFallbackSettings:
         rows = {spec.dotted: (value, is_set) for spec, value, is_set in effective_settings(tmp_path)}
         assert rows["fallback.order"] == (("gemini",), True)
         assert rows["fallback.threshold"] == (95.0, False)
+        assert rows["fallback.disabled"] == ((), False)
+
+
+def _fallback_file(root: Path, **section) -> None:
+    settings_path(root).write_text(json.dumps({"schemaVersion": 1, "fallback": section}))
+
+
+class TestFallbackRotation:
+    """``fallback.disabled``: plans off for now, keeping their place in the order."""
+
+    def test_nothing_is_off_by_default(self, tmp_path: Path):
+        loaded = load_fallback_settings(tmp_path)
+        assert loaded.disabled == ()
+        assert loaded.rotation == ("claude", "codex", "gemini")
+
+    def test_an_off_plan_keeps_its_place_but_leaves_the_rotation(self, tmp_path: Path):
+        _fallback_file(tmp_path, order=["codex", "claude", "gemini"], disabled=["claude"])
+        loaded = load_fallback_settings(tmp_path)
+        assert loaded.order == ("codex", "claude", "gemini")
+        assert loaded.disabled == ("claude",)
+        assert loaded.rotation == ("codex", "gemini")
+        assert loaded.is_off("claude") and not loaded.is_off("codex")
+
+    def test_a_plan_left_out_of_the_order_is_off_too(self, tmp_path: Path):
+        _fallback_file(tmp_path, order=["claude", "gemini"])
+        loaded = load_fallback_settings(tmp_path)
+        assert loaded.rotation == ("claude", "gemini")
+        assert loaded.is_off("codex")
+
+    def test_an_empty_list_is_nothing_off(self, tmp_path: Path):
+        _fallback_file(tmp_path, disabled=[])
+        assert load_fallback_settings(tmp_path).disabled == ()
+
+    @pytest.mark.parametrize("bad", ["codex", ["copilot"], ["codex", "codex"], [1], None])
+    def test_a_bad_list_is_nothing_off(self, tmp_path: Path, bad, caplog):
+        _fallback_file(tmp_path, disabled=bad)
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            assert load_fallback_settings(tmp_path).disabled == ()
+        assert "fallback.disabled" in caplog.text
+
+    def test_config_can_set_and_unset_it(self, tmp_path: Path):
+        assert set_setting(tmp_path, "fallback.disabled", "Gemini") == ["gemini"]
+        assert load_fallback_settings(tmp_path).rotation == ("claude", "codex")
+        assert unset_setting(tmp_path, "fallback.disabled") is True
+        assert load_fallback_settings(tmp_path).disabled == ()
+
+
+class TestSetFallbackOrder:
+    def test_every_plan_named_once_becomes_the_order(self, tmp_path: Path):
+        loaded = set_fallback_order(tmp_path, ["codex", "claude", "gemini"])
+        assert loaded.order == ("codex", "claude", "gemini")
+        raw = json.loads(settings_path(tmp_path).read_text())
+        assert raw["fallback"] == {"order": ["codex", "claude", "gemini"]}
+
+    def test_names_are_read_without_case(self, tmp_path: Path):
+        assert set_fallback_order(tmp_path, ["Gemini", "CODEX", "claude"]).order == (
+            "gemini", "codex", "claude",
+        )
+
+    def test_an_unknown_plan_is_refused_without_a_write(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="copilot.*claude, codex, gemini"):
+            set_fallback_order(tmp_path, ["claude", "codex", "copilot"])
+        assert not settings_path(tmp_path).exists()
+
+    def test_a_plan_named_twice_is_refused(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="codex.*once"):
+            set_fallback_order(tmp_path, ["codex", "claude", "codex", "gemini"])
+
+    def test_a_plan_that_is_on_must_be_named(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="gemini.*cswap plans off gemini"):
+            set_fallback_order(tmp_path, ["codex", "claude"])
+        assert not settings_path(tmp_path).exists()
+
+    def test_an_off_plan_left_unnamed_keeps_a_place_at_the_end(self, tmp_path: Path):
+        _fallback_file(tmp_path, disabled=["claude"])
+        loaded = set_fallback_order(tmp_path, ["gemini", "codex"])
+        assert loaded.order == ("gemini", "codex", "claude")
+        assert loaded.rotation == ("gemini", "codex")
+
+    def test_a_plan_already_left_out_may_stay_out(self, tmp_path: Path):
+        _fallback_file(tmp_path, order=["claude", "gemini"])
+        loaded = set_fallback_order(tmp_path, ["gemini", "claude"])
+        assert loaded.order == ("gemini", "claude")
+
+    def test_an_off_plan_named_stays_off(self, tmp_path: Path):
+        _fallback_file(tmp_path, disabled=["codex"])
+        loaded = set_fallback_order(tmp_path, ["codex", "gemini", "claude"])
+        assert loaded.order == ("codex", "gemini", "claude")
+        assert loaded.rotation == ("gemini", "claude")
+
+    def test_nothing_named_is_refused(self, tmp_path: Path):
+        with pytest.raises(ConfigError):
+            set_fallback_order(tmp_path, [])
+
+
+class TestSetFallbackPlanOn:
+    def test_off_keeps_the_order_and_leaves_the_rotation(self, tmp_path: Path):
+        _fallback_file(tmp_path, order=["codex", "claude", "gemini"])
+        loaded = set_fallback_plan_on(tmp_path, "codex", False)
+        assert loaded.order == ("codex", "claude", "gemini")
+        assert loaded.rotation == ("claude", "gemini")
+        raw = json.loads(settings_path(tmp_path).read_text())
+        assert raw["fallback"]["disabled"] == ["codex"]
+
+    def test_on_puts_it_back_in_its_place(self, tmp_path: Path):
+        _fallback_file(tmp_path, order=["codex", "claude", "gemini"], disabled=["codex", "gemini"])
+        loaded = set_fallback_plan_on(tmp_path, "codex", True)
+        assert loaded.rotation == ("codex", "claude")
+        assert loaded.disabled == ("gemini",)
+
+    def test_the_last_plan_turned_on_clears_the_key(self, tmp_path: Path):
+        _fallback_file(tmp_path, disabled=["codex"])
+        set_fallback_plan_on(tmp_path, "codex", True)
+        raw = json.loads(settings_path(tmp_path).read_text())
+        assert "disabled" not in raw.get("fallback", {})
+
+    def test_on_for_a_plan_left_out_of_the_order_adds_it_last(self, tmp_path: Path):
+        _fallback_file(tmp_path, order=["gemini", "claude"])
+        before = settings_path(tmp_path).read_text()
+        assert set_fallback_plan_on(tmp_path, "codex", False).is_off("codex")
+        assert settings_path(tmp_path).read_text() == before
+        loaded = set_fallback_plan_on(tmp_path, "codex", True)
+        assert loaded.order == ("gemini", "claude", "codex")
+        assert loaded.rotation == ("gemini", "claude", "codex")
+
+    def test_turning_off_twice_or_on_twice_changes_nothing(self, tmp_path: Path):
+        set_fallback_plan_on(tmp_path, "gemini", False)
+        before = settings_path(tmp_path).read_text()
+        assert set_fallback_plan_on(tmp_path, "gemini", False).disabled == ("gemini",)
+        assert settings_path(tmp_path).read_text() == before
+        assert set_fallback_plan_on(tmp_path, "codex", True).rotation == ("claude", "codex")
+
+    def test_the_last_plan_in_rotation_cannot_be_turned_off(self, tmp_path: Path):
+        _fallback_file(tmp_path, order=["claude"])
+        with pytest.raises(ConfigError, match="at least one plan"):
+            set_fallback_plan_on(tmp_path, "claude", False)
+
+    def test_an_unknown_plan_is_refused(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="copilot"):
+            set_fallback_plan_on(tmp_path, "copilot", False)
 
 
 class TestSettingSpecs:
