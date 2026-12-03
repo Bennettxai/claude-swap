@@ -61,7 +61,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from claude_swap import handoff, oauth, plans, spawn
+from claude_swap import handoff, oauth, plans, poll_policy, spawn
 from claude_swap.autoswitch import AutoSwitchEngine, SwitchEvent, TickOutcome
 from claude_swap.lines import BindingWindow
 from claude_swap.settings import AutoSwitchSettings, FallbackSettings
@@ -175,19 +175,14 @@ def binding_state(binding: BindingWindow | None, now: datetime) -> PlanState:
     """A Claude account's state from the window binding it under its lines."""
     if binding is None:
         return unreadable_state(None)
-    resets_at = _parse_reset(binding.resets_at)
+    resets_at = _reset_time(binding.resets_at)
     return window_state(not binding.over, binding.label, binding.pct, resets_at, now)
 
 
-def _parse_reset(value: str | None) -> datetime | None:
+def _reset_time(value: str | None) -> datetime | None:
     """An ISO reset time as an aware datetime, or None."""
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    ts = poll_policy.parse_reset_ts(value)
+    return None if ts is None else datetime.fromtimestamp(ts, tz=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -488,7 +483,7 @@ class ClaudeSide:
 
     def _unmanaged_state(self, refused: dict[str, str | None], now: datetime) -> PlanState:
         if _UNMANAGED in refused:
-            reset = _parse_reset(refused[_UNMANAGED])
+            reset = _reset_time(refused[_UNMANAGED])
             return window_state(False, oauth.REJECTED_LABEL, 100.0, reset, now)
         # Worded without a colon: the decision line quotes it after one.
         if self._switcher.has_live_login():

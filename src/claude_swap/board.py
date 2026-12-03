@@ -69,6 +69,8 @@ class Row:
 
 @dataclass(frozen=True)
 class Board:
+    """The rows in board order, the decision they show, and the settings read."""
+
     rows: tuple[Row, ...]
     decision: fallback.Decision
     settings: FallbackSettings
