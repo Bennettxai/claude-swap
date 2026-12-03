@@ -142,6 +142,19 @@ cswap rings                        # usage rings: each Claude account, Codex, Ge
 
 The exact rules are in [docs/fallback.md](https://github.com/Bennettxai/claude-swap/blob/main/docs/fallback.md).
 
+### Manage every plan
+
+`cswap plans` lists every plan `cswap go` can use (each Claude account, Codex, Gemini) with its state, and marks the one it would start now. Its subcommands set the order, take a plan out of rotation and back, sign in, and check the setup; one Claude account keeps its own commands (`cswap disable`, `cswap threshold`, ...).
+
+```bash
+cswap plans                            # the board: ready, near its limit, out until 14:10, signed out...
+cswap plans order codex claude gemini  # the order cswap go tries them in
+cswap plans off codex                  # skip Codex for now (cswap plans on codex to undo)
+cswap plans threshold 90               # Codex and Gemini count as spent at 90%
+cswap plans login gemini               # the provider's own sign-in
+cswap plans doctor                     # each CLI, its version and sign-in, and what to run if not
+```
+
 ### Run multiple accounts at the same time (session mode)
 
 Launch Claude Code as a specific account in the current terminal only — every other terminal and the VS Code extension stay on your default account, so two accounts can work in parallel.
@@ -213,6 +226,7 @@ cswap run 2                     # Run an account in this terminal only (session 
 cswap auto                      # Auto-switch when nearing rate limits (see above)
 cswap go                        # Run claude; at a usage limit, carry on in another plan
 cswap rings                     # Usage rings for every plan (Claude accounts, Codex, Gemini)
+cswap plans                     # Every plan's state, and the one cswap go would start (see above)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
@@ -424,7 +438,7 @@ cswap add-token --email user@example.com     # optional label override
 
 - [docs/auto-switch.md](https://github.com/Bennettxai/claude-swap/blob/main/docs/auto-switch.md) — the exact auto-switch rules: hysteresis margins, landing rules, per-account thresholds and tiers, polling cadence. Read it to find out why it did or didn't switch.
 - [docs/json-output.md](https://github.com/Bennettxai/claude-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
-- [docs/fallback.md](https://github.com/Bennettxai/claude-swap/blob/main/docs/fallback.md) — how `cswap go` picks a plan, what it does at a usage limit, what goes into the handoff brief, and the rules behind `cswap rings`.
+- [docs/fallback.md](https://github.com/Bennettxai/claude-swap/blob/main/docs/fallback.md) — how `cswap go` picks a plan, what it does at a usage limit, what goes into the handoff brief, and the rules behind `cswap plans` and `cswap rings`.
 - [docs/menubar.md](https://github.com/Bennettxai/claude-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
 
 `cswap --help` and `cswap <command> --help` document every flag.

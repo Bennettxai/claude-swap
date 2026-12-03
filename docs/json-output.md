@@ -65,3 +65,14 @@ One object, `{"schemaVersion":1,"plans":[…]}`, with the plans in ring order (C
 | `rings` | The tracks the ring draws, outer first: `id`, `usedPercent`, `tone` (`normal`, `warning` from 70, `danger` from 90). |
 
 The rules behind the rings are in [fallback.md](fallback.md#cswap-rings).
+
+## `cswap plans --json`
+
+One object with the board's rows in board order ([fallback.md](fallback.md#cswap-plans-the-board)):
+
+| Field | Meaning |
+|---|---|
+| `order`, `disabled`, `threshold` | The `fallback` settings the board was read with. |
+| `next` | The plan `cswap go` would start now: `provider`, `label`, `account`; `null` when no plan would start. |
+| `decision` | That decision in a sentence, as the text board ends with. |
+| `plans` | One object per row, with every field a `cswap rings --json` plan has except `rings`, and: `state` (`ready`, `near`, `out`, `signed_out`, `unreadable`, `not_installed`, `unmanaged`, `held` or `off`), `stateText` (the words the board shows), `fix` (the command that mends it, or `null`), `inRotation`, `next`. |

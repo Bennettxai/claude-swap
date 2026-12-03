@@ -16,6 +16,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 
 - `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status and switch.
 - `rings.py`: draws the usage rings `cswap rings` prints, one per plan, and the shape of its `--json`.
+- `board.py`: the `cswap plans` board, doctor and sign-in. A row per plan with its state and the plan `cswap go` would start, from `fallback.decide` with a dry-run `ClaudeSide`, and the shape of its `--json`.
 - `tui/`: the Textual dashboard. Blocking work runs in thread workers, never on the UI loop.
 - `menubar.py`: the macOS menu bar shell. `launch_agent.py` runs it under launchd and `app_bundle.py` gives it a bundle identifier.
 
@@ -24,8 +25,8 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `switcher.py`: `ClaudeAccountSwitcher`. Slots, add, remove, switch, swap, move, usage collection and the token refresh gate. See the map below.
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
-- `fallback.py`: `Supervisor`, behind `cswap go`. Runs an agent in the foreground and, at a usage limit, starts the next plan in `fallback.order`; its `ClaudeSide` asks `AutoSwitchEngine` for an account with room and switches through it. `handoff.py` spots the limit hit in a Claude Code transcript and writes the brief for Codex or Gemini.
-- `plans.py`: the read model for every plan: Claude rows built from an `AccountsSnapshot`, and the read-only Codex and Gemini usage readers.
+- `fallback.py`: `Supervisor`, behind `cswap go`. Runs an agent in the foreground and, at a usage limit, starts the next plan in `fallback.order`; its `ClaudeSide` asks `AutoSwitchEngine` for an account with room and switches through it. `decide` is the one choice of plan, which `cswap go` acts on and the `cswap plans` board shows. `handoff.py` spots the limit hit in a Claude Code transcript and writes the brief for Codex or Gemini.
+- `plans.py`: the read model for every plan: Claude rows built from an `AccountsSnapshot`, the read-only Codex and Gemini usage readers, and each provider's CLI facts (version, sign-in and update commands).
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
