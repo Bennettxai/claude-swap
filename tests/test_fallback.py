@@ -798,6 +798,9 @@ class TestClaudeSideCensus:
         state = harness.side.state()
         assert (state.kind, state.fix) == (fallback.UNMANAGED, "cswap add")
         assert harness.side.landing() is None
+        assert fallback.Decision(
+            (fallback.claude_standing(harness.side, lambda name: "/bin/claude"),), 0
+        ).line() == "Starting Claude: not managed by cswap yet (run cswap add)."
 
 
 class TestClaudeSideDryRun:

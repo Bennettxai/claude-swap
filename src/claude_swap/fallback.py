@@ -490,11 +490,14 @@ class ClaudeSide:
         if _UNMANAGED in refused:
             reset = _parse_reset(refused[_UNMANAGED])
             return window_state(False, oauth.REJECTED_LABEL, 100.0, reset, now)
+        # Worded without a colon: the decision line quotes it after one.
         if self._switcher.has_live_login():
-            return PlanState(UNMANAGED, "not managed: run cswap add", "cswap add")
+            return PlanState(
+                UNMANAGED, "not managed by cswap yet (run cswap add)", "cswap add"
+            )
         return PlanState(
             SIGNED_OUT,
-            f"signed out: run {plans.CLAUDE_SIGN_IN_FIX}",
+            f"signed out (run {plans.CLAUDE_SIGN_IN_FIX})",
             plans.CLAUDE_SIGN_IN_FIX,
         )
 
