@@ -2898,3 +2898,172 @@ class TestGoCommand:
         out = capsys.readouterr().out
         assert "fallback.order" in out
         assert "cswap go -- --model opus" in out
+
+
+class TestPlansCommand:
+    """`cswap plans`: the board, managing the rotation, sign-in and doctor."""
+
+    def _board(self, *, ready=True):
+        from claude_swap import board, fallback, plans
+        from claude_swap.settings import FallbackSettings
+
+        codex = plans.PlanUsage(
+            "codex", "Codex", plan="Prolite",
+            windows=(plans.PlanWindow("primary", "5h", 10.0),),
+        )
+        state = fallback.PlanState(fallback.READY, "ready")
+        standing = fallback.Standing("codex", "Codex", True, state)
+        return board.Board(
+            (board.Row(codex, state, state, next=True),),
+            fallback.Decision((standing,), 0),
+            FallbackSettings(),
+        )
+
+    def _run(self, argv, **patches):
+        from claude_swap import board
+
+        captured = {}
+
+        def fake_read(take, claude, **kwargs):
+            captured.update(take=take, claude=claude, **kwargs)
+            return self._board()
+
+        with patch.object(board, "read", patches.get("read", fake_read)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "plans", *argv]):
+            try:
+                cli.main()
+                code = 0
+            except SystemExit as e:
+                code = e.code or 0
+        return code, captured
+
+    def _settings(self):
+        backup = paths.get_backup_root()
+        return json.loads((backup / "settings.json").read_text()).get("fallback", {})
+
+    def test_the_board(self, temp_home, capsys, monkeypatch):
+        from claude_swap import printer
+
+        monkeypatch.setattr(printer, "_colors_enabled", False)
+        code, captured = self._run([])
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "▸ ○ Codex · Prolite  ready" in out
+        assert "cswap go would start Codex: ready." in out
+
+    def test_it_is_wired_to_the_usage_pass_and_a_dry_run_claude_side(self, temp_home):
+        from claude_swap import fallback
+        from claude_swap.snapshot_source import SnapshotSource
+
+        backup = paths.get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        (backup / "settings.json").write_text(json.dumps(
+            {"schemaVersion": 1, "fallback": {"disabled": ["gemini"], "threshold": 90}}
+        ))
+        _, captured = self._run([])
+        assert isinstance(captured["claude"], fallback.ClaudeSide)
+        assert captured["claude"]._engine.dry_run is True
+        assert captured["take"].__func__ is SnapshotSource.take
+        assert captured["settings"].disabled == ("gemini",)
+        assert captured["settings"].threshold == 90.0
+
+    def test_json(self, temp_home, capsys):
+        code, _ = self._run(["--json"])
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0
+        assert payload["next"]["provider"] == "codex"
+        assert payload["plans"][0]["state"] == "ready"
+
+    def test_order(self, temp_home, capsys):
+        code, _ = self._run(["order", "codex", "claude", "gemini"])
+        assert code == 0
+        assert self._settings()["order"] == ["codex", "claude", "gemini"]
+        assert "codex, claude, gemini" in capsys.readouterr().out
+
+    def test_order_without_every_plan_is_refused(self, temp_home, capsys):
+        code, _ = self._run(["order", "codex", "claude"])
+        assert code == 1
+        assert "cswap plans off gemini" in capsys.readouterr().err
+
+    def test_off_and_on(self, temp_home, capsys):
+        assert self._run(["off", "codex"])[0] == 0
+        assert self._settings()["disabled"] == ["codex"]
+        assert "cswap plans on codex" in capsys.readouterr().out
+        assert self._run(["on", "codex"])[0] == 0
+        assert "disabled" not in self._settings()
+        assert "claude, codex, gemini" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("who", ["2", "a@example.com"])
+    def test_one_claude_account_is_pointed_at_cswap_disable(self, temp_home, capsys, who):
+        code, _ = self._run(["off", who])
+        assert code == 1
+        assert f"cswap disable {who}" in capsys.readouterr().err
+        code, _ = self._run(["on", who])
+        assert f"cswap enable {who}" in capsys.readouterr().err
+
+    def test_threshold(self, temp_home, capsys):
+        assert self._run(["threshold", "90"])[0] == 0
+        assert self._settings()["threshold"] == 90.0
+        assert "90%" in capsys.readouterr().out
+        assert self._run(["threshold", "20"])[0] == 1
+        assert "between 50 and 100" in capsys.readouterr().err
+
+    def test_login_runs_the_sign_in_and_exits_with_its_code(self, temp_home):
+        from claude_swap import board
+
+        seen = {}
+
+        def fake_sign_in(provider, **kwargs):
+            seen.update(provider=provider, **kwargs)
+            return 4
+
+        with patch.object(board, "sign_in", fake_sign_in):
+            code, _ = self._run(["login", "codex"])
+        assert code == 4
+        assert seen["provider"] == "codex"
+        assert seen["unmanaged_login"] is False
+
+    def test_login_names_the_plans(self, temp_home, capsys):
+        code, _ = self._run(["login", "copilot"])
+        assert code == 2
+
+    def test_doctor_exits_1_when_a_plan_in_rotation_needs_fixing(self, temp_home, capsys, monkeypatch):
+        from claude_swap import board, plans, printer
+
+        monkeypatch.setattr(printer, "_colors_enabled", False)
+        versions = {
+            "claude": plans.CliVersion(None),
+            "codex": plans.CliVersion("/bin/codex", (0, 172, 0), "0.172.0"),
+            "gemini": plans.CliVersion(None),
+        }
+        with patch.object(board, "read_versions", return_value=versions):
+            code, _ = self._run(["doctor"])
+        assert code == 1
+        out = capsys.readouterr().out
+        assert "ok   Codex   codex 0.172.0 · signed in · usage readable" in out
+        assert "claude not found on PATH → run: cswap plans off claude" in out
+
+    def test_json_goes_with_the_board_only(self, temp_home):
+        assert self._run(["--json", "doctor"])[0] == 2
+
+    def test_a_switcher_error_is_exit_1(self, temp_home, capsys):
+        from claude_swap.exceptions import ConfigError
+
+        with patch("claude_swap.cli.ClaudeAccountSwitcher", side_effect=ConfigError("nope")):
+            code, _ = self._run([])
+        assert code == 1
+        assert "nope" in capsys.readouterr().err
+
+    def test_main_help_lists_plans(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "help"]):
+            with pytest.raises(SystemExit):
+                cli.main()
+        assert "plans [order|on|off|threshold|login|doctor]" in capsys.readouterr().out
+
+    def test_help_points_at_the_account_commands(self, capsys):
+        code, _ = self._run(["--help"])
+        out = capsys.readouterr().out
+        assert code == 0
+        for command in ("cswap disable", "cswap enable", "cswap threshold", "cswap priority"):
+            assert command in out

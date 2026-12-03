@@ -1021,6 +1021,147 @@ def _rings_command(argv: list[str]) -> None:
         print(rings.render_plans(rows, width=shutil.get_terminal_size().columns))
 
 
+def _plans_command(argv: list[str]) -> None:
+    """Handle `cswap plans [--json] | order | on | off | threshold | login | doctor`.
+
+    The board and the doctor read through ``board.read``: Claude's accounts
+    from the same usage pass as `cswap list` (``SnapshotSource.take``) and a
+    dry-run ``fallback.ClaudeSide``, so they show what `cswap go` would do
+    and switch nothing. order, on, off and threshold edit the ``fallback``
+    settings through ``settings.py``; one Claude account is managed with the
+    account commands (`cswap disable` and the rest), which this only names.
+    """
+    from claude_swap import board, fallback
+    from claude_swap.plans import NAMES, PROVIDERS
+    from claude_swap.settings import (
+        format_setting_value,
+        load_fallback_settings,
+        load_settings,
+        set_fallback_order,
+        set_fallback_plan_on,
+        set_setting,
+    )
+    from claude_swap.snapshot_source import SnapshotSource
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} plans",
+        description=(
+            "Every plan cswap go can run a task on, in one place: each Claude\n"
+            "account, Codex (ChatGPT plan) and Gemini (Antigravity), with its state\n"
+            "and a mark on the one cswap go would start now."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap plans                          # the board
+  cswap plans order codex claude gemini
+  cswap plans off codex                # cswap go skips Codex; it keeps its place
+  cswap plans on codex
+  cswap plans threshold 90             # Codex and Gemini count as spent at 90%
+  cswap plans login codex              # the provider's own sign-in
+  cswap plans doctor                   # what is set up, and what to run if not
+
+One Claude account: cswap disable N, cswap enable N, cswap threshold N PCT,
+cswap priority N TIER.
+        """,
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Emit the board as JSON on stdout"
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    sub = parser.add_subparsers(
+        dest="action", metavar="{order,on,off,threshold,login,doctor}"
+    )
+    p_order = sub.add_parser("order", help="Set the order cswap go tries the plans in")
+    p_order.add_argument("plans", nargs="+", metavar="PLAN", help="claude, codex, gemini")
+    p_on = sub.add_parser("on", help="Put a plan back in rotation, in its place")
+    p_on.add_argument("plan", metavar="PLAN")
+    p_off = sub.add_parser("off", help="Take a plan out of rotation; it keeps its place")
+    p_off.add_argument("plan", metavar="PLAN")
+    p_threshold = sub.add_parser(
+        "threshold", help="Percent used at which a Codex or Gemini plan is spent"
+    )
+    p_threshold.add_argument("percent", metavar="PCT")
+    p_login = sub.add_parser("login", help="Run a provider's own sign-in")
+    p_login.add_argument("plan", choices=PROVIDERS, metavar="PLAN")
+    sub.add_parser("doctor", help="Check each plan's CLI, sign-in and usage")
+    args = parser.parse_args(argv)
+    if args.json and args.action:
+        parser.error("--json can only be used with the board (cswap plans --json)")
+    if args.action in ("on", "off") and args.plan.strip().lower() not in PROVIDERS:
+        verb = "enable" if args.action == "on" else "disable"
+        error(
+            f"Error: '{args.plan}' is not a plan. For one Claude account, run "
+            f"`cswap {verb} {args.plan}`."
+        )
+        sys.exit(1)
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        root = switcher.backup_dir
+        if args.action == "order":
+            settings = set_fallback_order(root, args.plans)
+            print(f"cswap go tries the plans in this order: {', '.join(settings.rotation)}")
+            _print_off_plans(settings)
+            return
+        if args.action in ("on", "off"):
+            settings = set_fallback_plan_on(root, args.plan, args.action == "on")
+            plan = args.plan.strip().lower()
+            if args.action == "off":
+                print(
+                    f"{NAMES[plan]} is off: cswap go skips it until "
+                    f"`cswap plans on {plan}`."
+                )
+            else:
+                print(
+                    f"{NAMES[plan]} is on. cswap go tries: "
+                    f"{', '.join(settings.rotation)}"
+                )
+            return
+        if args.action == "threshold":
+            value = set_setting(root, "fallback.threshold", args.percent)
+            print(
+                f"Codex and Gemini have room while every window is under "
+                f"{format_setting_value(value)}%."
+            )
+            return
+        if args.action == "login":
+            code = board.sign_in(
+                args.plan,
+                say=print,
+                unmanaged_login=board.live_login_unmanaged(switcher),
+            )
+            sys.exit(code)
+        settings = load_fallback_settings(root)
+        claude = fallback.ClaudeSide(switcher, load_settings(root), dry_run=True)
+        current = board.read(SnapshotSource(switcher).take, claude, settings=settings)
+    except ClaudeSwitchError as e:
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+        sys.exit(130)
+
+    if args.action == "doctor":
+        checks = board.doctor(current, board.read_versions())
+        print(board.render_doctor(checks))
+        sys.exit(board.doctor_exit_code(checks))
+    if args.json:
+        print(json.dumps(board.payload(current), indent=2))
+    else:
+        print(board.render(current))
+
+
+def _print_off_plans(settings) -> None:
+    off = [plan for plan in settings.order if plan in settings.disabled]
+    if off:
+        print(dimmed(f"Off: {', '.join(off)} (cswap plans on <plan>)"))
+
+
 # Claude Code flags that pick a session: `cswap go` passes its own.
 _GO_SESSION_FLAGS = frozenset(
     {"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session"}
@@ -1604,6 +1745,9 @@ def main() -> None:
     if argv and argv[0] == "go":
         _go_command(argv[1:])
         return  # only reachable in tests where sys.exit is mocked
+    if argv and argv[0] == "plans":
+        _plans_command(argv[1:])
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "config":
         _config_command(sys.argv[2:])
         return
@@ -1677,6 +1821,8 @@ Commands:
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s go [prompt] [-- ...]       run claude; at a limit, carry on elsewhere
   %(prog)s rings                      usage rings: Claude accounts, Codex, Gemini
+  %(prog)s plans [order|on|off|threshold|login|doctor]
+                                      every plan in one place: board and settings
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts
