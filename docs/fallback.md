@@ -87,7 +87,7 @@ Each row has the compact ring of its fullest account-wide window (`·` when noth
 
 Room is judged as `cswap go` judges it ([above](#which-plan-runs)). Codex and Gemini are judged on the windows that decide their room: the account-wide ones, Gemini's own `gemini-*` buckets when it reports them.
 
-`▸` marks the row `cswap go` would start now, and the last line says why, as `cswap go` would (`cswap go would start Claude 2 (b@example.com): Claude 1 is out until 14:10.`). It is the same decision `cswap go` makes, from the same code, with one difference: where `cswap go` would switch to another Claude account first, the board names that account and switches nothing (the auto-switch engine's dry run). It refreshes no token and writes no setting. Claude's usage comes from the same pass as `cswap list`. With nothing to run, nothing is marked and the line says why.
+`▸` marks the row `cswap go` would start now, and the last line says why, as `cswap go` would (`cswap go would start Claude 2 (b@example.com): Claude 1 is out until 14:10.`). It is the same decision `cswap go` makes, from the same code, with one difference: where `cswap go` would switch to another Claude account first, the board names that account and switches nothing (the auto-switch engine's dry run, which freshens no target's token and writes no setting or engine state). Claude's usage comes from the same pass as `cswap list`. With nothing to run, nothing is marked and the line says why.
 
 `--json` prints the same rows; the shape is in [json-output.md](json-output.md#cswap-plans---json).
 

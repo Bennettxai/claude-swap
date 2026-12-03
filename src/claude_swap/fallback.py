@@ -345,7 +345,8 @@ class ClaudeSide:
     account the task would start on (:meth:`landing`) and the accounts
     passed over to get there (:meth:`passed`). With ``dry_run`` the engine
     decides as ``cswap auto --dry-run`` does: it names the account it would
-    move to and switches nothing, refreshes no token and writes no state.
+    move to and switches nothing, freshens no target's token and writes no
+    engine state. Usage is still collected the way ``cswap list`` collects it.
     """
 
     def __init__(
