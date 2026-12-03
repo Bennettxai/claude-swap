@@ -72,7 +72,7 @@ EXIT_NO_PLAN = 3
 
 STOP_TIMEOUT_S = 10.0
 
-_NAMES = {plans.CLAUDE: "Claude", plans.CODEX: "Codex", plans.GEMINI: "Gemini"}
+_NAMES = plans.NAMES
 # Key of a live login cswap does not manage, among the refused accounts.
 _UNMANAGED = ""
 

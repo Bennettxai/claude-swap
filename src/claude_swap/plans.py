@@ -36,8 +36,12 @@ its own way (``2.1.335 (Claude Code)``, ``codex-cli 0.172.0``, ``1.5.21``),
 so :func:`read_version` takes the first ``x.y.z`` it prints. Each signs in
 and updates with its own command (:data:`SIGN_IN`, :data:`UPDATE`), read
 from their ``--help`` on Claude Code 2.1.335, Codex CLI 0.172.0 and
-Antigravity 1.5.21: Antigravity has no login subcommand and signs in when
-``agy`` starts.
+Antigravity 1.5.21. Claude Code is started plainly and signed in with
+``/login`` inside it, the way the README adds an account: ``claude auth
+login`` exists too, but whether it ends the login it replaces the way
+``/logout`` can (revoking the refresh token a cswap slot holds) has not
+been measured. Antigravity has no login subcommand and signs in when ``agy``
+starts.
 """
 
 from __future__ import annotations
@@ -74,14 +78,12 @@ STATUS_TOKEN_EXPIRED = "token_expired"
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_NOT_INSTALLED = "not_installed"
 
+#: Each provider by name.
+NAMES = {CLAUDE: "Claude", CODEX: "Codex", GEMINI: "Gemini"}
 #: The command each provider runs as.
 CLI = {CLAUDE: "claude", CODEX: "codex", GEMINI: "agy"}
 #: Each provider's own sign-in, run in the foreground by ``cswap plans login``.
-SIGN_IN = {
-    CLAUDE: ("claude", "auth", "login"),
-    CODEX: ("codex", "login"),
-    GEMINI: ("agy",),
-}
+SIGN_IN = {CLAUDE: ("claude",), CODEX: ("codex", "login"), GEMINI: ("agy",)}
 #: Each provider's own update command.
 UPDATE = {CLAUDE: "claude update", CODEX: "codex update", GEMINI: "agy update"}
 #: The command that mends a Claude login only a new sign-in can fix.

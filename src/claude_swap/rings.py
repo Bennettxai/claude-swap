@@ -115,11 +115,14 @@ def ring_windows(plan: PlanUsage) -> tuple[PlanWindow, ...]:
     return tuple(w for w in wide if any(w is kept for kept in fullest))
 
 
+def compact_glyph(used_percent: float) -> str:
+    """One character for a table row: an empty to full circle, unstyled."""
+    return _COMPACT[min(4, int((_clamped(used_percent) + 12.5) // 25))]
+
+
 def compact_ring(used_percent: float) -> str:
-    """One character for a table row: an empty to full circle, in its tone."""
-    used = _clamped(used_percent)
-    glyph = _COMPACT[min(4, int((used + 12.5) // 25))]
-    return _TONE_STYLES[tone(used)](glyph)
+    """:func:`compact_glyph` in its tone."""
+    return _TONE_STYLES[tone(_clamped(used_percent))](compact_glyph(used_percent))
 
 
 def mark(plan: PlanUsage) -> str:

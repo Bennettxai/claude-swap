@@ -710,9 +710,7 @@ class TestReadVersion:
 
     def test_each_provider_signs_in_and_updates_with_its_own_cli(self):
         assert plans.SIGN_IN == {
-            "claude": ("claude", "auth", "login"),
-            "codex": ("codex", "login"),
-            "gemini": ("agy",),
+            "claude": ("claude",), "codex": ("codex", "login"), "gemini": ("agy",),
         }
         assert plans.UPDATE == {
             "claude": "claude update", "codex": "codex update", "gemini": "agy update",
