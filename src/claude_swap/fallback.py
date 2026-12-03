@@ -10,7 +10,8 @@ room, without asking:
    (``handoff.build_brief``) as its first prompt;
 3. Gemini, on the Google plan through Antigravity (``agy -i <brief>``).
 
-The order and the plans used are ``fallback.order``.
+The order and the plans used are ``fallback.order``, less the plans turned
+off in ``fallback.disabled``.
 
 **Room.** A Claude account has room while it is under its own switch lines,
 the ones ``cswap auto`` leaves at; :class:`ClaudeSide` asks the auto-switch
@@ -27,6 +28,15 @@ usage (``handoff.TranscriptTailer``). On a hit the agent is sent SIGTERM
 (``terminate`` on Windows), killed if it has not gone after
 ``STOP_TIMEOUT_S``, and the next plan is started. A Codex or Antigravity
 session is judged once, when it is started; when it ends, so does the run.
+
+**One decision.** :func:`decide` picks the plan, from a :class:`Standing`
+per plan: :func:`claude_standing` (which settles the Claude accounts) and
+:func:`plan_standing`. ``cswap go`` and the ``cswap plans`` board both call
+them, the board with a ``dry_run`` :class:`ClaudeSide` that names the
+account it would move to without switching. A standing carries a
+:class:`PlanState`, the plan's state in the words both show (``ready``,
+``near its limit (86% of 5h)``, ``out until 14:10``), and
+:meth:`Decision.line` is the sentence ``cswap go`` says before it starts.
 
 An agent that exits by itself, with no limit hit, ends the run with its exit
 code. The command lines are the ones measured on Claude Code 2.1.334
@@ -46,12 +56,14 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
 from claude_swap import handoff, oauth, plans, spawn
-from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
+from claude_swap.autoswitch import AutoSwitchEngine, SwitchEvent, TickOutcome
+from claude_swap.lines import BindingWindow
 from claude_swap.settings import AutoSwitchSettings, FallbackSettings
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -65,6 +77,245 @@ _NAMES = {plans.CLAUDE: "Claude", plans.CODEX: "Codex", plans.GEMINI: "Gemini"}
 _UNMANAGED = ""
 
 _logger = logging.getLogger("claude-swap")
+
+# A plan's state, as the board and the decision line put it.
+READY = "ready"
+NEAR = "near"
+OUT = "out"
+SIGNED_OUT = "signed_out"
+UNREADABLE = "unreadable"
+NOT_INSTALLED = "not_installed"
+OFF = "off"
+UNMANAGED = "unmanaged"
+HELD = "held"
+# Codex or Gemini already started in this run: it is not started twice.
+RAN = "ran"
+
+#: A plan with room reads as near its limit from here: the ring's warning tone.
+NEAR_LIMIT_PCT = 70.0
+
+
+@dataclass(frozen=True)
+class PlanState:
+    """Where a plan stands, in plain words.
+
+    ``kind`` is one of the constants above, ``text`` the words (``out until
+    14:10``), ``fix`` the command that mends it when one does, and
+    ``detail`` why usage could not be read.
+    """
+
+    kind: str
+    text: str
+    fix: str | None = None
+    detail: str | None = None
+
+    def clause(self, who: str) -> str:
+        """``who`` and this state as part of a sentence."""
+        if self.kind == UNREADABLE:
+            return f"could not read {who}'s usage" + (
+                f" ({self.detail})" if self.detail else ""
+            )
+        return f"{who} is {self.text}"
+
+
+def window_state(
+    room: bool, label: str, pct: float, resets_at: datetime | None, now: datetime
+) -> PlanState:
+    """A readable plan's state from the window that decides it.
+
+    Out (no room) until that window resets; with room, near its limit from
+    :data:`NEAR_LIMIT_PCT` used, ready below it.
+    """
+    if not room:
+        if resets_at is not None and resets_at > now:
+            return PlanState(OUT, f"out until {oauth.reset_clock_string(resets_at, now)}")
+        if label == oauth.REJECTED_LABEL:
+            return PlanState(OUT, "out: refused")
+        return PlanState(OUT, f"out ({pct:.0f}% of {label})")
+    if pct >= NEAR_LIMIT_PCT:
+        return PlanState(NEAR, f"near its limit ({pct:.0f}% of {label})")
+    return PlanState(READY, "ready")
+
+
+def unreadable_state(detail: str | None, fix: str | None = None) -> PlanState:
+    """A plan whose usage cannot be read, and why."""
+    text = f"usage unreadable: {detail}" if detail else "usage unreadable"
+    return PlanState(UNREADABLE, text, fix, detail)
+
+
+def usage_state(plan: plans.PlanUsage, threshold: float, now: datetime) -> PlanState:
+    """A Codex or Gemini plan's state against ``fallback.threshold``.
+
+    Out until the last window over the threshold resets (or with no time,
+    when one of them has none); otherwise near or ready by the fullest
+    window. The windows are the ones :func:`plans.has_room` judges on.
+    """
+    if plan.status == plans.STATUS_NOT_INSTALLED:
+        return PlanState(NOT_INSTALLED, "not installed")
+    if plan.signed_out:
+        text = f"signed out: run {plan.fix}" if plan.fix else "signed out"
+        return PlanState(SIGNED_OUT, text, plan.fix, plan.detail)
+    windows = plans.deciding_windows(plan)
+    if not windows:
+        return unreadable_state(plan.detail, plan.fix)
+    over = [w for w in windows if w.used_percent >= threshold]
+    if over:
+        unknown = [w for w in over if w.resets_at is None]
+        window = (
+            max(unknown, key=lambda w: w.used_percent)
+            if unknown
+            else max(over, key=lambda w: w.resets_at)
+        )
+        return window_state(False, window.label, window.used_percent, window.resets_at, now)
+    fullest = max(windows, key=lambda w: w.used_percent)
+    return window_state(True, fullest.label, fullest.used_percent, fullest.resets_at, now)
+
+
+def binding_state(binding: BindingWindow | None, now: datetime) -> PlanState:
+    """A Claude account's state from the window binding it under its lines."""
+    if binding is None:
+        return unreadable_state(None)
+    resets_at = _parse_reset(binding.resets_at)
+    return window_state(not binding.over, binding.label, binding.pct, resets_at, now)
+
+
+def _parse_reset(value: str | None) -> datetime | None:
+    """An ISO reset time as an aware datetime, or None."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+@dataclass(frozen=True)
+class Standing:
+    """One plan as the decision sees it.
+
+    ``room`` is True, False, or None when its usage could not be read;
+    ``label`` names it (for Claude, the account it would run on), and
+    ``state`` says where it stands. ``passed`` holds, for Claude, the
+    accounts it went past: the live login it would leave, or every account
+    when none has room.
+    """
+
+    provider: str
+    label: str
+    room: bool | None
+    state: PlanState
+    passed: tuple[tuple[str, PlanState], ...] = ()
+
+    def clauses(self) -> list[str]:
+        """Why this plan was passed over."""
+        if self.passed:
+            return [state.clause(who) for who, state in self.passed]
+        return [self.state.clause(self.label)]
+
+
+@dataclass(frozen=True)
+class Decision:
+    """The plan to start, and every standing looked at to choose it.
+
+    ``index`` is the chosen plan's place in ``looked``; ``anyway`` marks a
+    plan chosen with its usage unreadable because none had room.
+    """
+
+    looked: tuple[Standing, ...]
+    index: int | None = None
+    anyway: bool = False
+
+    @property
+    def chosen(self) -> Standing | None:
+        return None if self.index is None else self.looked[self.index]
+
+    @property
+    def provider(self) -> str | None:
+        chosen = self.chosen
+        return None if chosen is None else chosen.provider
+
+    def reasons(self) -> list[str]:
+        """Why: the plans passed over, or the chosen plan's own state."""
+        chosen = self.chosen
+        if chosen is None or self.anyway:
+            return [clause for standing in self.looked for clause in standing.clauses()]
+        before = [
+            clause for standing in self.looked[: self.index] for clause in standing.clauses()
+        ]
+        own = [state.clause(who) for who, state in chosen.passed]
+        return before + own or [chosen.state.text]
+
+    def line(self, start: str = "Starting") -> str:
+        """The decision in one sentence: ``Starting Claude 2 (b@x): Claude 1 is out until 14:10.``"""
+        chosen = self.chosen
+        if chosen is None:
+            if not self.looked:
+                return "No plan is in rotation: turn one on with `cswap plans on <plan>`."
+            return "No plan has room: " + "; ".join(self.reasons()) + "."
+        anyway = " anyway" if self.anyway else ""
+        return f"{start} {chosen.label}{anyway}: " + "; ".join(self.reasons()) + "."
+
+    def passed_sentences(self) -> list[str]:
+        """The plans passed over, a sentence each, for the line after a limit hit."""
+        if self.chosen is None:
+            return [self.line()]
+        sentences: list[str] = []
+        for standing in self.looked[: self.index + 1]:
+            if standing is self.chosen and not self.anyway:
+                break
+            name = _NAMES[standing.provider]
+            if standing.room is None:
+                sentences.append(f"Could not read {standing.label}'s usage.")
+            elif standing.state.kind == NOT_INSTALLED:
+                sentences.append(f"{name} is not installed.")
+            elif standing.provider == plans.CLAUDE:
+                sentences.append("No Claude account has room.")
+            elif standing.state.kind != RAN:
+                sentences.append(f"{name} has no room.")
+        return sentences
+
+
+def decide(order: Sequence[str], standing: Callable[[str], Standing]) -> Decision:
+    """The plan to run next: the first in ``order`` with room.
+
+    Failing that, the first whose usage could not be read (``anyway``).
+    ``standing`` is asked for plans in order and not for those after the
+    one chosen by room. With nothing to run, ``index`` is None.
+    """
+    looked: list[Standing] = []
+    first_unreadable: int | None = None
+    for provider in order:
+        current = standing(provider)
+        looked.append(current)
+        if current.room is True:
+            return Decision(tuple(looked), len(looked) - 1)
+        if current.room is None and first_unreadable is None:
+            first_unreadable = len(looked) - 1
+    if first_unreadable is not None:
+        return Decision(tuple(looked), first_unreadable, anyway=True)
+    return Decision(tuple(looked))
+
+
+def plan_standing(
+    plan: plans.PlanUsage, threshold: float, now: datetime
+) -> Standing:
+    """A Codex or Gemini plan's standing. Not installed is no room."""
+    state = usage_state(plan, threshold, now)
+    room = False if state.kind == NOT_INSTALLED else plans.has_room(plan, threshold)
+    return Standing(plan.provider, _NAMES[plan.provider], room, state)
+
+
+def claude_standing(
+    claude: "ClaudeSide", which: Callable[[str], str | None]
+) -> Standing:
+    """Claude's standing: ``claude.settle()``, unless ``claude`` is not on PATH."""
+    if which(plans.CLI[plans.CLAUDE]) is None:
+        return Standing(
+            plans.CLAUDE, "Claude", False, PlanState(NOT_INSTALLED, "not installed")
+        )
+    room = claude.settle()
+    return Standing(plans.CLAUDE, claude.label(), room, claude.state(), claude.passed())
 
 
 class Child(Protocol):
@@ -93,6 +344,13 @@ class ClaudeSide:
     Holds the accounts this run has seen refused, each until its limit
     resets, and hands them to the engine so it reads them as spent whatever
     the usage store still says.
+
+    Each :meth:`settle` also leaves its census behind: every account the
+    engine could run on with its :class:`PlanState` (:meth:`states`), the
+    account the task would start on (:meth:`landing`) and the accounts
+    passed over to get there (:meth:`passed`). With ``dry_run`` the engine
+    decides as ``cswap auto --dry-run`` does: it names the account it would
+    move to and switches nothing, refreshes no token and writes no state.
     """
 
     def __init__(
@@ -101,25 +359,48 @@ class ClaudeSide:
         settings: AutoSwitchSettings,
         *,
         clock: Callable[[], float] = time.time,
+        dry_run: bool = False,
     ) -> None:
         self._switcher = switcher
         self._clock = clock
         self._engine = AutoSwitchEngine(
-            switcher, settings, self._log_event, clock=clock
+            switcher, settings, self._on_event, clock=clock, dry_run=dry_run
         )
         self._refused: dict[str, datetime | None] = {}
+        # The account a dry-run tick named, for this settle.
+        self._would_switch_to: str | None = None
+        self._states: dict[str, PlanState] = {}
+        self._state = unreadable_state(None)
+        self._passed: tuple[tuple[str, PlanState], ...] = ()
 
-    @staticmethod
-    def _log_event(event: Any) -> None:
+    def _on_event(self, event: Any) -> None:
         _logger.debug("fallback: %s", event.human())
+        if isinstance(event, SwitchEvent) and event.dry_run and event.to_ref:
+            self._would_switch_to = str(event.to_ref.get("number"))
+
+    def landing(self) -> str | None:
+        """The account a task would start on; None for a login cswap does not manage."""
+        return self._would_switch_to or self._switcher.current_account_number()
 
     def label(self) -> str:
-        """The live login in words: ``Claude 2 (b@example.com)``."""
-        number = self._switcher.current_account_number()
+        """That account in words: ``Claude 2 (b@example.com)``."""
+        number = self.landing()
         if number is None:
             return "Claude"
         email = self._switcher.account_email(number)
         return f"Claude {number} ({email})" if email else f"Claude {number}"
+
+    def states(self) -> dict[str, PlanState]:
+        """The last settle's state of every account the engine could run on."""
+        return dict(self._states)
+
+    def state(self) -> PlanState:
+        """The last settle's state of the account it would start on."""
+        return self._state
+
+    def passed(self) -> tuple[tuple[str, PlanState], ...]:
+        """The accounts the last settle went past, as ``("Claude 1", state)``."""
+        return self._passed
 
     def reject(self, hit: handoff.LimitHit) -> None:
         """Record that Claude Code refused the live login until ``hit`` resets."""
@@ -153,12 +434,41 @@ class ClaudeSide:
         ``claude`` would use, and the transcript shows its refusal.
         """
         refused = self._still_refused()
+        now = datetime.fromtimestamp(self._clock(), tz=timezone.utc)
+        self._would_switch_to = None
         current = self._switcher.current_account_number()
         if current is None:
             # No managed login to rank against or switch away from.
-            return _UNMANAGED not in refused
+            room = _UNMANAGED not in refused
+            self._states = {}
+            self._state = self._unmanaged_state(refused, now)
+            self._passed = () if room else (("Claude", self._state),)
+            return room
         managed = {key: reset for key, reset in refused.items() if key != _UNMANAGED}
-        room = self._engine.room_by_account(rejected=managed)
+        bindings = self._engine.bindings_by_account(rejected=managed)
+        self._states = {
+            number: binding_state(binding, now) for number, binding in bindings.items()
+        }
+        room = {
+            number: None if binding is None else not binding.over
+            for number, binding in bindings.items()
+        }
+        result = self._decide(current, managed, room)
+        landing = self.landing()
+        self._state = self._states.get(landing) or unreadable_state(None)
+        if result is False:
+            self._passed = tuple(
+                (f"Claude {number}", state) for number, state in self._states.items()
+            )
+        elif result is True and landing != current and current in self._states:
+            self._passed = ((f"Claude {current}", self._states[current]),)
+        else:
+            self._passed = ()
+        return result
+
+    def _decide(
+        self, current: str, managed: dict[str, str | None], room: dict[str, bool | None]
+    ) -> bool | None:
         if room.get(current) is True:
             return True
         elsewhere = [has for number, has in room.items() if number != current]
@@ -175,6 +485,18 @@ class ClaudeSide:
         if current in managed:
             return False
         return room.get(current)
+
+    def _unmanaged_state(self, refused: dict[str, str | None], now: datetime) -> PlanState:
+        if _UNMANAGED in refused:
+            reset = _parse_reset(refused[_UNMANAGED])
+            return window_state(False, oauth.REJECTED_LABEL, 100.0, reset, now)
+        if self._switcher.has_live_login():
+            return PlanState(UNMANAGED, "not managed: run cswap add", "cswap add")
+        return PlanState(
+            SIGNED_OUT,
+            f"signed out: run {plans.CLAUDE_SIGN_IN_FIX}",
+            plans.CLAUDE_SIGN_IN_FIX,
+        )
 
 
 class Supervisor:
@@ -224,71 +546,21 @@ class Supervisor:
 
     # -- choosing ---------------------------------------------------------
 
-    def _standing(self, provider: str) -> tuple[bool | None, str]:
-        """``(room, why)`` for one plan: True, False, or None for unreadable.
-
-        ``why`` is the plan in a few words, for the line that says nothing
-        has room. A plan that is not installed has no room.
-        """
+    def _standing(self, provider: str) -> Standing:
+        """One plan's standing; Codex and Gemini run at most once a run."""
         if provider == plans.CLAUDE:
-            if self._which("claude") is None:
-                return False, "not installed"
-            room = self._claude.settle()
-            if room is None:
-                return None, "usage unreadable"
-            return room, "has room" if room else "no account under its switch line"
+            return claude_standing(self._claude, self._which)
         if provider in self._started:
-            return False, "already ran"
-        plan = self._read_plan(provider)
-        if plan.status == plans.STATUS_NOT_INSTALLED:
-            return False, "not installed"
-        room = plans.has_room(plan, self._settings.threshold)
-        if room is None:
-            return None, plan.detail or "usage unreadable"
-        if room:
-            return True, "has room"
-        fullest = max(
-            (w for w in plan.windows if not w.scoped), key=lambda w: w.used_percent
+            return Standing(
+                provider, _NAMES[provider], False, PlanState(RAN, "already used in this run")
+            )
+        return plan_standing(
+            self._read_plan(provider), self._settings.threshold, datetime.now(timezone.utc)
         )
-        why = f"{fullest.label} {fullest.used_percent:.0f}%"
-        if fullest.resets_at is not None:
-            why += f", resets {self._clock_text(fullest.resets_at)}"
-        return False, why
 
     @staticmethod
     def _clock_text(when: datetime) -> str:
         return oauth.reset_clock_string(when, datetime.now(timezone.utc))
-
-    def _choose(self) -> tuple[str | None, list[str]]:
-        """The plan to run next, and a sentence per plan passed over for it.
-
-        The first plan in the order with room; failing that, the first whose
-        usage could not be read. Plans after the chosen one are not looked
-        at. With no plan to run, the sentences are every plan's standing.
-        """
-        passed: list[str] = []
-        standings: list[str] = []
-        unreadable: list[tuple[str, int]] = []
-        for provider in self._settings.rotation:
-            room, why = self._standing(provider)
-            name = _NAMES[provider]
-            standings.append(f"{name}: {why}")
-            if room is True:
-                return provider, passed
-            if room is None:
-                unreadable.append((provider, len(passed)))
-                label = self._claude.label() if provider == plans.CLAUDE else name
-                passed.append(f"Could not read {label}'s usage.")
-            elif why == "not installed":
-                passed.append(f"{name} is not installed.")
-            elif provider == plans.CLAUDE:
-                passed.append("No Claude account has room.")
-            elif why != "already ran":
-                passed.append(f"{name} has no room.")
-        if unreadable:
-            provider, position = unreadable[0]
-            return provider, passed[: position + 1]
-        return None, ["No plan has room: " + "; ".join(standings) + "."]
 
     # -- launching --------------------------------------------------------
 
@@ -313,24 +585,19 @@ class Supervisor:
             return ["codex", first] if first else ["codex"]
         return ["agy", "-i", first] if first else ["agy"]
 
-    def _announce(
-        self, provider: str, passed: list[str], hit_text: str | None, unreadable: bool
-    ) -> None:
-        parts = [hit_text] if hit_text else []
-        if provider == plans.CLAUDE:
-            label = self._claude.label()
-            if unreadable:
-                parts += passed + ["Starting it anyway."]
-            elif hit_text:
-                parts += passed + [f"Continuing on {label}."]
-            else:
-                parts += passed + [f"Starting {label}."]
+    def _announce(self, decision: Decision, hit_text: str | None) -> None:
+        """Say what starts: the decision line first, the carry-on line after a hit."""
+        if hit_text is None:
+            self._say(decision.line())
+            return
+        parts = [hit_text, *decision.passed_sentences()]
+        if decision.anyway:
+            parts.append("Starting it anyway.")
+        elif decision.provider == plans.CLAUDE:
+            parts.append(f"Continuing on {self._claude.label()}.")
         else:
-            name = _NAMES[provider]
-            parts += passed
-            if unreadable:
-                parts.append("Starting it anyway.")
-            elif self._tailer is not None:
+            name = _NAMES[decision.provider]
+            if self._tailer is not None:
                 parts.append(f"Continuing in {name} with a handoff brief.")
             else:
                 parts.append(f"Starting {name}.")
@@ -349,13 +616,13 @@ class Supervisor:
         hit: handoff.LimitHit | None = None
         hit_text: str | None = None
         while True:
-            provider, passed = self._choose()
+            decision = decide(self._settings.rotation, self._standing)
+            provider = decision.provider
             if provider is None:
-                self._say(" ".join(([hit_text] if hit_text else []) + passed))
+                self._say(" ".join(([hit_text] if hit_text else []) + [decision.line()]))
                 return EXIT_NO_PLAN
-            unreadable = bool(passed) and passed[-1].startswith("Could not read")
             argv = self._argv(provider, hit)
-            self._announce(provider, passed, hit_text, unreadable)
+            self._announce(decision, hit_text)
             if provider != plans.CLAUDE:
                 self._started.add(provider)
             child = self._launch(argv)

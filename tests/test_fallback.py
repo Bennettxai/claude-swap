@@ -102,6 +102,9 @@ class FakeAgents:
         return child
 
 
+OUT_TEXT = "out until 14:10"
+
+
 class FakeClaude:
     """Claude accounts as ``(label, room)``; ``settle`` moves to the next with room."""
 
@@ -111,6 +114,7 @@ class FakeClaude:
         self.rejected: set[int] = set()
         self.hits: list[handoff.LimitHit] = []
         self.settled = 0
+        self._passed: tuple = ()
 
     def label(self) -> str:
         return self.accounts[self.active][0]
@@ -119,17 +123,38 @@ class FakeClaude:
         self.hits.append(hit)
         self.rejected.add(self.active)
 
+    def _state_of(self, index: int) -> fallback.PlanState:
+        room = False if index in self.rejected else self.accounts[index][1]
+        if room is True:
+            return fallback.PlanState(fallback.READY, "ready")
+        if room is False:
+            return fallback.PlanState(fallback.OUT, OUT_TEXT)
+        return fallback.PlanState(fallback.UNREADABLE, "usage unreadable")
+
+    def state(self) -> fallback.PlanState:
+        return self._state_of(self.active)
+
+    def passed(self) -> tuple:
+        return self._passed
+
     def settle(self) -> bool | None:
         self.settled += 1
+        self._passed = ()
         if not self.accounts:
             return None
+        start = self.active
         if self.active not in self.rejected and self.accounts[self.active][1] is True:
             return True
         for index, (_, room) in enumerate(self.accounts):
             if index not in self.rejected and room is True:
                 self.active = index
+                self._passed = ((self.accounts[start][0], self._state_of(start)),)
                 return True
-        if self.active in self.rejected:
+        if self.active in self.rejected or self.accounts[self.active][1] is False:
+            self._passed = tuple(
+                (label, self._state_of(index))
+                for index, (label, _) in enumerate(self.accounts)
+            )
             return False
         return self.accounts[self.active][1]
 
@@ -206,7 +231,13 @@ class TestStart:
     def test_it_says_what_it_starts(self, tmp_path):
         rig = Rig(tmp_path)
         rig.run()
-        assert rig.said == ["Starting Claude 1 (a@example.com)."]
+        assert rig.said == ["Starting Claude 1 (a@example.com): ready."]
+
+    def test_it_says_which_account_it_passed_over_and_why(self, tmp_path):
+        claude = FakeClaude(("Claude 1", False), ("Claude 2 (b@example.com)", True))
+        rig = Rig(tmp_path, claude)
+        rig.run()
+        assert rig.said == ["Starting Claude 2 (b@example.com): Claude 1 is out until 14:10."]
 
     def test_claude_spent_starts_codex_with_the_prompt(self, tmp_path):
         rig = Rig(
@@ -216,7 +247,7 @@ class TestStart:
         rig.agents.scripts["codex"].append(("exit", 4))
         assert rig.run() == 4
         assert rig.agents.launched == [["codex", "fix the tests"]]
-        assert rig.said == ["No Claude account has room. Starting Codex."]
+        assert rig.said == ["Starting Codex: Claude 1 is out until 14:10."]
 
     def test_codex_spent_too_starts_gemini_interactive(self, tmp_path):
         rig = Rig(
@@ -279,7 +310,10 @@ class TestStart:
         )
         rig.run()
         assert rig.agents.launched == [["claude", "--session-id", SID]]
-        assert rig.said == ["Could not read Claude 1's usage. Starting it anyway."]
+        assert rig.said == [
+            "Starting Claude 1 anyway: could not read Claude 1's usage; "
+            "could not read Codex's usage (unavailable); Gemini is out (100% of 5h)."
+        ]
 
         rig = Rig(
             tmp_path, FakeClaude(("Claude 1", False)),
@@ -304,10 +338,18 @@ class TestStart:
         assert rig.run() == fallback.EXIT_NO_PLAN
         assert rig.agents.launched == []
         (line,) = rig.said
-        assert line.startswith("No plan has room")
-        assert "Claude: no account under its switch line" in line
-        assert "Codex: 7d 100%" in line and "resets" in line
-        assert "Gemini: not installed" in line
+        assert line == (
+            "No plan has room: Claude 1 is out until 14:10; Codex is out until "
+            f"{fallback.oauth.reset_clock_string(reset, datetime.now(timezone.utc))}; "
+            "Gemini is not installed."
+        )
+
+    def test_with_every_plan_off_it_says_how_to_turn_one_on(self, tmp_path):
+        rig = Rig(tmp_path, settings=FallbackSettings(order=("claude",), disabled=("claude",)))
+        assert rig.run() == fallback.EXIT_NO_PLAN
+        assert rig.said == [
+            "No plan is in rotation: turn one on with `cswap plans on <plan>`."
+        ]
 
 
 class TestLimitHit:
@@ -584,7 +626,229 @@ class TestWholeLoop:
             ["codex", agents.launched[2][1]],
         ]
         assert harness.h.active_number() == 2
-        assert said[0] == "Starting Claude 1 (a@example.com)."
+        assert said[0] == "Starting Claude 1 (a@example.com): ready."
         assert "Continuing on Claude 2 (b@example.com)." in said[1]
         assert "Continuing in Codex" in said[2]
         assert agents.launched[2][1].startswith("You are picking up a task")
+
+
+NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+
+
+def _clock_of(when: datetime) -> str:
+    from claude_swap import oauth
+
+    return oauth.reset_clock_string(when, NOW)
+
+
+class TestPlanStates:
+    """The words the board and ``cswap go`` use for where a plan stands."""
+
+    def test_near_is_the_rings_warning_tone(self):
+        from claude_swap import rings
+
+        assert fallback.NEAR_LIMIT_PCT == rings.WARNING_PCT
+
+    def test_under_the_line_is_ready_then_near(self):
+        assert fallback.window_state(True, "5h", 69.0, None, NOW) == fallback.PlanState(
+            fallback.READY, "ready"
+        )
+        near = fallback.window_state(True, "5h", 86.4, None, NOW)
+        assert (near.kind, near.text) == (fallback.NEAR, "near its limit (86% of 5h)")
+
+    def test_over_the_line_is_out_until_it_resets(self):
+        later = NOW + timedelta(days=6, hours=-2)
+        out = fallback.window_state(False, "7d", 99.0, later, NOW)
+        assert (out.kind, out.text) == (fallback.OUT, f"out until {_clock_of(later)}")
+        assert fallback.window_state(False, "7d", 99.0, None, NOW).text == "out (99% of 7d)"
+        past = NOW - timedelta(minutes=1)
+        assert fallback.window_state(False, "5h", 100.0, past, NOW).text == "out (100% of 5h)"
+
+    def test_a_refusal_with_no_reset(self):
+        from claude_swap import oauth
+
+        out = fallback.window_state(False, oauth.REJECTED_LABEL, 100.0, None, NOW)
+        assert out.text == "out: refused"
+
+    def test_a_plan_judged_on_the_fallback_threshold(self):
+        soon = NOW + timedelta(hours=2)
+        later = NOW + timedelta(days=3)
+        plan = plans.PlanUsage(
+            "codex", "Codex",
+            windows=(
+                plans.PlanWindow("primary", "5h", 96, soon),
+                plans.PlanWindow("secondary", "7d", 97, later),
+                plans.PlanWindow("additional:x", "x", 100, scoped=True),
+            ),
+        )
+        # Out until the last window over the line resets, not the first.
+        assert fallback.usage_state(plan, 95.0, NOW).text == f"out until {_clock_of(later)}"
+        assert fallback.usage_state(plan, 98.0, NOW).text == "near its limit (97% of 7d)"
+        assert fallback.usage_state(_ok("codex", 10.0), 95.0, NOW).kind == fallback.READY
+
+    def test_a_plan_that_cannot_be_read_says_what_fixes_it(self):
+        signed_out = plans.PlanUsage(
+            "codex", "Codex", status="unavailable", detail="not signed in",
+            signed_out=True, fix="codex login",
+        )
+        state = fallback.usage_state(signed_out, 95.0, NOW)
+        assert (state.kind, state.text, state.fix) == (
+            fallback.SIGNED_OUT, "signed out: run codex login", "codex login",
+        )
+        assert state.clause("Codex") == "Codex is signed out: run codex login"
+
+        expired = plans.PlanUsage(
+            "codex", "Codex", status="token_expired", detail="Codex token expired",
+            fix="codex",
+        )
+        state = fallback.usage_state(expired, 95.0, NOW)
+        assert (state.kind, state.text, state.fix) == (
+            fallback.UNREADABLE, "usage unreadable: Codex token expired", "codex",
+        )
+        assert state.clause("Codex") == "could not read Codex's usage (Codex token expired)"
+
+        missing = fallback.usage_state(_status("gemini", "not_installed"), 95.0, NOW)
+        assert (missing.kind, missing.text) == (fallback.NOT_INSTALLED, "not installed")
+        assert missing.clause("Gemini") == "Gemini is not installed"
+
+
+class TestDecide:
+    def _standing(self, provider, room, kind=fallback.READY, text="ready"):
+        return fallback.Standing(provider, provider.title(), room, fallback.PlanState(kind, text))
+
+    def test_the_first_plan_with_room_and_nothing_after_it_is_looked_at(self):
+        looked = []
+
+        def standing(provider):
+            looked.append(provider)
+            return {
+                "claude": self._standing("claude", False, fallback.OUT, "out until 14:10"),
+                "codex": self._standing("codex", True),
+                "gemini": self._standing("gemini", True),
+            }[provider]
+
+        decision = fallback.decide(("claude", "codex", "gemini"), standing)
+        assert decision.provider == "codex" and not decision.anyway
+        assert looked == ["claude", "codex"]
+        assert decision.line() == "Starting Codex: Claude is out until 14:10."
+        assert decision.line("cswap go would start") == (
+            "cswap go would start Codex: Claude is out until 14:10."
+        )
+
+    def test_with_none_with_room_the_first_unreadable_one_anyway(self):
+        standings = {
+            "claude": self._standing("claude", False, fallback.OUT, "out until 14:10"),
+            "codex": self._standing("codex", None, fallback.UNREADABLE, "usage unreadable"),
+            "gemini": self._standing("gemini", None, fallback.UNREADABLE, "usage unreadable"),
+        }
+        decision = fallback.decide(("claude", "codex", "gemini"), standings.__getitem__)
+        assert (decision.provider, decision.anyway) == ("codex", True)
+        assert decision.line() == (
+            "Starting Codex anyway: Claude is out until 14:10; "
+            "could not read Codex's usage; could not read Gemini's usage."
+        )
+
+    def test_nothing_to_run(self):
+        standings = {"claude": self._standing("claude", False, fallback.NOT_INSTALLED, "not installed")}
+        decision = fallback.decide(("claude",), standings.__getitem__)
+        assert decision.provider is None
+        assert decision.line() == "No plan has room: Claude is not installed."
+        assert fallback.decide((), standings.__getitem__).line().startswith(
+            "No plan is in rotation"
+        )
+
+
+class TestClaudeSideCensus:
+    """What a settle leaves behind for the decision line and the board."""
+
+    def test_each_account_the_engine_could_run_on_has_a_state(self, side):
+        reset = _iso_at(side.h.clock.now + 3600)
+        side.usage = {"1": _usage(96, reset), "2": _usage(86)}
+        assert side.settle() is True
+        states = side.side.states()
+        assert states["1"].kind == fallback.OUT
+        assert states["1"].text.startswith("out until ")
+        assert (states["2"].kind, states["2"].text) == (
+            fallback.NEAR, "near its limit (86% of 5h)",
+        )
+        assert side.side.landing() == "2"
+        assert side.side.state() == states["2"]
+        assert side.side.passed() == (("Claude 1", states["1"]),)
+
+    def test_staying_on_the_live_login_passes_nothing(self, side):
+        assert side.settle() is True
+        assert side.side.passed() == ()
+        assert side.side.state().kind == fallback.READY
+
+    def test_no_room_passes_every_account(self, side):
+        side.usage = {"1": _usage(95), "2": _usage(93)}
+        assert side.settle() is False
+        assert [who for who, _ in side.side.passed()] == ["Claude 1", "Claude 2"]
+
+    def test_a_refused_account_is_out_until_its_refusal_ends(self, side):
+        reset = datetime.fromtimestamp(side.h.clock.now + 600, tz=timezone.utc)
+        side.side.reject(_hit(reset))
+        side.settle()
+        assert side.side.states()["1"].kind == fallback.OUT
+
+    def test_a_login_cswap_does_not_manage_says_run_cswap_add(self, temp_home):
+        harness = ClaudeSideHarness(temp_home)
+        harness.h.make_live("stranger@example.com", 9)
+        assert harness.settle() is True
+        state = harness.side.state()
+        assert (state.kind, state.fix) == (fallback.UNMANAGED, "cswap add")
+        assert harness.side.landing() is None
+
+
+class TestClaudeSideDryRun:
+    """``dry_run``: the same decision, switching nothing (the board's view)."""
+
+    def test_it_names_the_account_it_would_move_to_and_stays(self, temp_home):
+        harness = ClaudeSideHarness(temp_home)
+        harness.side = fallback.ClaudeSide(
+            harness.h.switcher, harness.h.settings, clock=harness.h.clock, dry_run=True
+        )
+        harness.usage = {"1": _usage(95), "2": _usage(10)}
+        assert harness.settle() is True
+        assert harness.h.active_number() == 1
+        assert harness.side.landing() == "2"
+        assert harness.side.label() == "Claude 2 (b@example.com)"
+        assert [who for who, _ in harness.side.passed()] == ["Claude 1"]
+
+    def test_staying_put_lands_on_the_live_login(self, temp_home):
+        harness = ClaudeSideHarness(temp_home)
+        harness.side = fallback.ClaudeSide(
+            harness.h.switcher, harness.h.settings, clock=harness.h.clock, dry_run=True
+        )
+        assert harness.settle() is True
+        assert harness.side.landing() == "1"
+
+
+class TestFirstLineOnARealSwitcher:
+    def test_starting_on_another_account_names_the_one_left(self, temp_home, tmp_path):
+        harness = ClaudeSideHarness(temp_home)
+        reset = harness.h.clock.now + 3600
+        harness.usage = {"1": _usage(96, _iso_at(reset)), "2": _usage(10)}
+        said: list[str] = []
+        supervisor = fallback.Supervisor(
+            claude=harness.side,
+            read_plan=lambda provider: _ok(provider),
+            settings=FallbackSettings(),
+            launch=FakeAgents(tmp_path),
+            say=said.append,
+            config_home=tmp_path,
+            cwd="/work/project",
+            which=lambda name: f"/bin/{name}",
+            new_session_id=lambda: SID,
+            poll_interval=0.01,
+            stop_timeout=0.05,
+        )
+        with harness._patched():
+            supervisor.run()
+        from claude_swap import oauth
+
+        clock = oauth.reset_clock_string(
+            datetime.fromtimestamp(reset, tz=timezone.utc),
+            datetime.fromtimestamp(harness.h.clock.now, tz=timezone.utc),
+        )
+        assert said[0] == f"Starting Claude 2 (b@example.com): Claude 1 is out until {clock}."
