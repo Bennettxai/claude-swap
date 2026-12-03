@@ -8136,3 +8136,37 @@ class TestRoomByAccount:
             side_effect=ClaudeSwitchError("locked"),
         ):
             assert harness.engine.room_by_account() == {}
+
+
+class TestBindingsByAccount:
+    """``bindings_by_account``: the window holding each account back."""
+
+    def test_each_account_has_its_binding_window_or_none(self, harness):
+        reset = _iso_at(harness.clock.now + 3600)
+        usage = {"1": _usage(50), "2": _usage(96, reset), "3": None}
+        entries = {num: _entry_for(value, harness.clock.now) for num, value in usage.items()}
+        with patch.object(harness.switcher, "usage_entries_by_account", return_value=entries):
+            bindings = harness.engine.bindings_by_account()
+        assert set(bindings) == {"1", "2", "3"}
+        assert bindings["3"] is None
+        assert (bindings["1"].label, bindings["1"].pct, bindings["1"].over) == ("5h", 50.0, False)
+        assert (bindings["2"].pct, bindings["2"].resets_at, bindings["2"].over) == (96.0, reset, True)
+
+    def test_a_rejected_account_is_bound_by_its_refusal(self, harness):
+        reset = _iso_at(harness.clock.now + 600)
+        usage = {"1": _usage(10), "2": _usage(10), "3": _usage(10)}
+        entries = {num: _entry_for(value, harness.clock.now) for num, value in usage.items()}
+        with patch.object(harness.switcher, "usage_entries_by_account", return_value=entries):
+            bindings = harness.engine.bindings_by_account(rejected={"1": reset})
+        assert bindings["1"].over is True
+        assert bindings["1"].resets_at == reset
+
+    def test_room_is_read_from_the_same_windows(self, harness):
+        usage = {"1": _usage(50), "2": _usage(90), "3": None}
+        entries = {num: _entry_for(value, harness.clock.now) for num, value in usage.items()}
+        with patch.object(harness.switcher, "usage_entries_by_account", return_value=entries):
+            bindings = harness.engine.bindings_by_account()
+            room = harness.engine.room_by_account()
+        assert room == {
+            num: None if b is None else not b.over for num, b in bindings.items()
+        }

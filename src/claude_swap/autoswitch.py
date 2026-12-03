@@ -1034,12 +1034,29 @@ class AutoSwitchEngine:
         """Whether each account the engine could run on is under its lines.
 
         True under every one of its own switch lines, False at or over one,
-        None when its usage cannot be read. Covers the live login and every
-        account a tick could pick: switchable, OAuth, not quarantined.
-        ``rejected`` is as for :meth:`tick`. The lines, models and readings
-        are the ones a tick decides with, read on demand like ``cswap
-        list`` (the store decides what is fetched). Switches nothing and
-        emits nothing; a failed read gives an empty answer.
+        None when its usage cannot be read. Read from
+        :meth:`bindings_by_account`, so it covers the same accounts.
+        """
+        return {
+            num: None if binding is None else not binding.over
+            for num, binding in self.bindings_by_account(rejected=rejected).items()
+        }
+
+    def bindings_by_account(
+        self, *, rejected: Mapping[str, str | None] | None = None
+    ) -> dict[str, BindingWindow | None]:
+        """The window holding back each account the engine could run on.
+
+        Its ``over`` says whether the account is at or over one of its own
+        switch lines, and its ``resets_at`` is when the account comes back
+        (what the engine schedules recovery on); None when its usage cannot
+        be read. Covers the live login and every account a tick could pick:
+        switchable, OAuth, not quarantined. ``rejected`` is as for
+        :meth:`tick`: a rejected account is bound by its refusal. The
+        lines, models and readings are the ones a tick decides with, read
+        on demand like ``cswap list`` (the store decides what is fetched).
+        Switches nothing and emits nothing; a failed read gives an empty
+        answer.
         """
         self._rejected = dict(rejected or {})
         try:
@@ -1057,13 +1074,14 @@ class AutoSwitchEngine:
                 numbers.insert(0, current)
             thresholds = self._resolve_thresholds(settings)
             usage = self._decision_usage(self.switcher.usage_entries_by_account())
-            room: dict[str, bool | None] = {}
+            bindings: dict[str, BindingWindow | None] = {}
             for num in numbers:
                 if self.switcher.account_kind_for(num) == "api_key":
                     continue  # billed per token: no window, so no line
-                binding = self._binding(usage.get(num), settings, thresholds[num])
-                room[num] = None if binding is None else not binding.over
-            return room
+                bindings[num] = self._binding(
+                    usage.get(num), settings, thresholds[num]
+                )
+            return bindings
         except ClaudeSwitchError:
             _logger.debug("room census failed", exc_info=True)
             return {}
