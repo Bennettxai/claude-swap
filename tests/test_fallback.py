@@ -330,7 +330,7 @@ class TestStart:
         assert rig.claude.settled == 0
 
     def test_nothing_with_room_starts_nothing_and_says_why(self, tmp_path):
-        reset = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
+        reset = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(days=3)
         spent = plans.PlanUsage(
             "codex", "Codex", windows=(plans.PlanWindow("secondary", "7d", 100, reset),)
         )
